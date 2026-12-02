@@ -32,7 +32,7 @@ type tablePage struct {
 	left      float64
 }
 
-var tableTitle = regexp.MustCompile(`(?i)^\s*(?:table\s+|表\s*)([a-z]?\d+(?:[.\-]\d+)*|[ivxlcdm]+)\b`)
+var tableTitle = regexp.MustCompile(`(?i)^\s*(?:\*{1,2})?(?:table\s+|(?:续)?表\s*)([a-z]?\d+(?:[.\-]\d+)*|[ivxlcdm]+)\b`)
 var continuedTitle = regexp.MustCompile(`(?i)\bcont(?:inued|[’']?d)\b|续表|接上表`)
 var headerGap = regexp.MustCompile(`\s{2,}`)
 
@@ -327,7 +327,7 @@ func applyTableSeams(blocks []any, pages []int, seams map[int]tableSeam) error {
 				}
 				name := tableKey(Str(r[0]))
 				owner := tableKey(stripContinuedSuffix(s.tail[0]))
-				if name != "" && name != owner && name != owner+"continued" && name != "continued" {
+				if name != "" && tableKey(stripContinuedSuffix(Str(r[0]))) != owner && name != "continued" {
 					return fmt.Errorf("page %d: unexpected row %q before %q", p, r[0], s.nextLabel)
 				}
 				first++

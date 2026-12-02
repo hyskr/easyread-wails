@@ -260,3 +260,17 @@ test("translated table renders bilingual views cleanly and untranslated button o
     assert.equal(PR.tableParts(translated, "zh").head[0][0], "方法");
   }
 });
+
+test("continued tables join split cells across three pages and keep separate table numbers", () => {
+  const t = (id, page, caption_en, rows) => ({id, page, caption_en, type:"table", head:[["Theory","Scope"]], rows});
+  const blocks = [t("a", 1, "Table 1", [["Prospect","first"]]),
+    t("b", 2, "Table 1 (continued)", [["Prospect (continued)",{en:"second",zh:"续文"}]]),
+    t("c", 3, "**Table 1** (continued)", [["Prospect (continued)","third"],["Next","new"]]),
+    t("d", 4, "Table 2 (continued)", [["Different","other"]])];
+  const html = render(blocks);
+  assert.equal((html.match(/<section class="blk blk-table"/g) || []).length, 2);
+  assert.match(html, /first second third/);
+  assert.match(html, /first 续文 third/);
+  assert.doesNotMatch(html, /\[object Object\]/);
+  for (const id of ["b","c"]) assert.equal(html.split('id="b-' + id + '"').length, 2);
+});

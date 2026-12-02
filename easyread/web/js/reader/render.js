@@ -36,7 +36,7 @@
     if (value.every((row) => !Array.isArray(row))) return [value];
     return value.map((row) => Array.isArray(row) ? row : [row]);
   }
-  PR.hasTableZh = (b) => !!(b && b.type === "table" && (tableRows(b.head_zh).length || tableRows(b.rows_zh).length));
+  PR.hasTableZh = (b) => !!(b && b.type === "table" && (tableRows(b.head_zh).length || tableRows(b.rows_zh).length || tableRows(b.rows).some(row => row.some(c => c?.zh))));
   PR.tableHasTranslatableText = (b) => {
     if (!b || b.type !== "table") return false;
     for (const m of [tableRows(b.head), tableRows(b.rows)]) {
@@ -114,11 +114,13 @@
     return '<div class="caption"><div class="zh' + (en ? " en-main" : "") + '"' + en + ' data-key="' + key + '">' + body + staleTag(key) + "</div>" + enIfZh(key, b.caption_en) + "</div>";
   }
   // Older translations sometimes store a whole table note in the last row's first cell.
-  PR.tableParts = function (b, lang) {
+  function pageTableParts(b, lang) {
     const useZh = lang === "zh" ? true : lang === "en" ? false : PR.hasTableZh(b) && !(PR.originalFirst && PR.originalFirst());
     const rawHead = useZh && tableRows(b.head_zh).length ? b.head_zh : b.head;
     const rawRows = useZh && tableRows(b.rows_zh).length ? b.rows_zh : b.rows;
-    const head = tableRows(rawHead), rows = tableRows(rawRows);
+    const cells = matrix => tableRows(matrix).map(row => row.map(c =>
+      c && typeof c === "object" ? (useZh ? c.zh || c.en : c.en || c.zh) || "" : c));
+    const head = cells(rawHead), rows = cells(rawRows);
     const notes = [];
     let end = rows.length;
     if (head.some(r => r.length > 1) || rows.some(r => r.length > 1)) {
@@ -138,6 +140,60 @@
       return [label.replace(/^ +/, spaces => "\u00a0".repeat(spaces.length)), ...row.slice(1)];
     });
     return {head, rows: displayRows, notes};
+  }
+  // Physical blocks remain the source of truth for retries and PDF navigation.
+  const groups = new Map(), continuedBlocks = new Set();
+  const cleanLabel = text => String(text ?? "").normalize("NFKC").replace(/\*/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+  const carrySuffix = /\s*\((?:continued|cont[’']?d\.?|续)\)\s*$/i;
+  function tableNumber(b) {
+    const caption = cleanLabel(b.caption_en || b.caption_zh);
+    return caption.match(/^(?:table\s*|(?:续)?表\s*)([a-z]?\d+(?:[.-]\d+)*|[ivxlcdm]+)(?![\w])/i)?.[1] || cleanLabel(b.num);
+  }
+  function groupTables(blocks) {
+    groups.clear();
+    continuedBlocks.clear();
+    let first, previous;
+    for (const b of blocks) {
+      if (b?.type !== "table") { previous = null; continue; }
+      const caption = cleanLabel(b.caption_en || b.caption_zh);
+      const head = tableRows(b.head);
+      const width = head[0]?.length;
+      if (previous && b.page === previous.page + 1 && tableNumber(b) && tableNumber(b) === tableNumber(previous) &&
+          /\b(?:continued|cont[’']?d)\b|续表|接上表|\(续\)/i.test(caption) &&
+          width && tableRows(first.head)[0]?.length === width) {
+        if (!groups.has(first)) groups.set(first, [first]);
+        groups.get(first).push(b);
+        continuedBlocks.add(b);
+      } else first = b;
+      previous = b;
+    }
+  }
+  PR.tableParts = function (b, lang) {
+    const group = groups.get(b);
+    if (!group) return pageTableParts(b, lang);
+    lang ||= group.some(PR.hasTableZh) && !PR.originalFirst?.() ? "zh" : "en";
+    const parts = pageTableParts(b, lang);
+    const anchors = new Map();
+    let owner = cleanLabel(pageTableParts(b, "en").rows.at(-1)?.[0]);
+    for (const page of group.slice(1)) {
+      const next = pageTableParts(page, lang);
+      const source = pageTableParts(page, "en").rows;
+      const label = cleanLabel(source[0]?.[0]);
+      const tail = parts.rows.at(-1), carry = next.rows[0];
+      const join = owner && carrySuffix.test(label) && label.replace(carrySuffix, "") === owner &&
+        tail && carry && tail.length === carry.length;
+      const index = parts.rows.length - (join ? 1 : 0);
+      if (!anchors.has(index)) anchors.set(index, []);
+      anchors.get(index).push(page.id);
+      if (join) {
+        parts.rows[index] = tail.map((c, i) => i && carry[i]
+          ? [c, carry[i]].filter(Boolean).join(/[\u3400-\u9fff]$/.test(c) && /^[\u3400-\u9fff]/.test(carry[i]) ? "" : " ") : c);
+      }
+      parts.rows.push(...next.rows.slice(join ? 1 : 0));
+      parts.notes.push(...next.notes);
+      owner = cleanLabel(source.at(-1)?.[0]).replace(carrySuffix, "");
+    }
+    return {...parts, anchors};
   };
   PR.tableNotesHtml = (notes, b) => notes.map(note => '<div class="caption table-note">' +
     PR.md(note, PR.footnoteOptions(b.id)) + "</div>").join("");
@@ -172,11 +228,12 @@
       const style = (i) => (al[i] ? ' style="text-align:' + ({ l: "left", r: "right", c: "center" }[al[i]] || "left") + '"' : "");
       const renderTable = (parts, cls, attrs) => {
         const head = parts.head.map((r) => "<tr>" + r.map((c, i) => "<th" + style(i) + ">" + cell(c, b) + "</th>").join("") + "</tr>").join("");
-        const rows = parts.rows.map((r) => "<tr>" + r.map((c, i) => "<td" + style(i) + ">" + cell(c, b) + "</td>").join("") + "</tr>").join("");
+        const rows = parts.rows.map((r, n) => "<tr>" + r.map((c, i) => "<td" + style(i) + ">" +
+          (i === 0 && !attrs ? (parts.anchors?.get(n) || []).map(id => '<span id="b-' + PR.esc(id) + '"></span>').join("") : "") + cell(c, b) + "</td>").join("") + "</tr>").join("");
         return '<div class="tbl-wrap' + cls + '"' + attrs + '><table class="tbl"><thead>' + head + "</thead><tbody>" + rows + "</tbody></table></div>";
       };
       let tableHtml, notes;
-      if (PR.hasTableZh(b)) {
+      if ((groups.get(b) || [b]).some(PR.hasTableZh)) {
         const zhParts = PR.tableParts(b, "zh"), enParts = PR.tableParts(b, "en");
         tableHtml = '<div class="table-bilingual">' + renderTable(zhParts, " zh paired-translation", "") + renderTable(enParts, " en", ' lang="en"') + "</div>";
         notes = zhParts.notes.length ? zhParts.notes : enParts.notes;
@@ -346,12 +403,14 @@
     const done = new Set((S.paper.translation || {}).done_pages || []);
     const allPages = (S.paper.meta || {}).pages || [];
     const blocks = S.paper.blocks || [];
+    groupTables(blocks);
     const defer = opening && blocks.length >= 80 && PR.store.mode === "server" &&
       S.paper.meta?.source_type !== "web" && typeof IntersectionObserver !== "undefined";
     const sections = [];
     for (const raw of blocks) {
       const b = raw && typeof raw === "object" ? raw : null;
       if (!b || !R[b.type]) continue;
+      if (continuedBlocks.has(b)) { lastPage = Math.max(lastPage, b.page); continue; }
       if (S.paper.meta?.source_type === "web" && b.en?.trim() === S.paper.meta.title_en?.trim()) continue;
       let before = "";
       if (b.page && b.page > lastPage + 1) {
@@ -388,6 +447,7 @@
   /* 只重排一个块（编辑保存后用），不动别的块 */
   PR.renderBlock = function (id) {
     const b = PR.blockById[id];
+    if (continuedBlocks.has(b) || groups.has(b)) return PR.renderPaper();
     const node = document.getElementById("b-" + id);
     if (!b || !node || !R[b.type]) return;
     const fresh = document.createElement("div");

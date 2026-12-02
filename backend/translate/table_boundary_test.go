@@ -144,3 +144,13 @@ func TestStripContinuedSuffixPreventsDoubleContinuedLabel(t *testing.T) {
 		t.Fatalf("expected single continued suffix, got %q", got)
 	}
 }
+
+func TestFormattedTableNumberDisambiguatesSameHeader(t *testing.T) {
+	head := []any{[]any{"A", "B"}}
+	first := Object{"type": "table", "page": 4, "head": head, "caption_en": "**Table 1** (continued)", "id": "a"}
+	second := Object{"type": "table", "page": 4, "head": head, "caption_en": "**Table 2**", "id": "b"}
+	b, err := seamBlock([]any{first, second}, 4, tableSeam{number: "1", labels: []string{"A", "B"}})
+	if err != nil || b["id"] != "a" {
+		t.Fatal(b, err)
+	}
+}
