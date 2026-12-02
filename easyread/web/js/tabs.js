@@ -108,19 +108,33 @@
       else if (url.hash) win.PR.jumpTo(decodeURIComponent(url.hash.slice(1)), { noBack: true, instant: true });
     } else if (url.hash) {
       win.location.hash = url.hash;
-      if (win.PR?.jumpTo) requestAnimationFrame(() => win.PR.jumpTo(url.hash.slice(1), { instant: true }));
+      if (win.PR?.jumpTo) requestAnimationFrame(() => win.PR.jumpTo(decodeURIComponent(url.hash.slice(1)), { instant: true }));
     }
   }
   function bind(tab) {
     const win = tab.frame.contentWindow, doc = win.document;
     if (win.PR?.lib) win.PR.lib.openReader = id => open("/read/" + encodeURIComponent(id));
-    if (win.PR?.citationNav) win.PR.openPaperTab = open;
+    if (win.PR) win.PR.openPaperTab = open;
     doc.addEventListener("click", e => {
       const link = e.target.closest("a[href]");
       if (!link || link.matches("[data-cite-paper], [data-cite-passage]")) return;
-      const url = new URL(link.href);
-      if (url.origin !== location.origin) return;
-      if (url.hash && url.pathname === win.location.pathname && url.search === win.location.search) return;
+      let url;
+      try { url = new URL(link.href); } catch (_) { return; }
+      if (url.origin !== location.origin) {
+        if (window.easyreadDesktop?.openExternal && ["http:", "https:", "mailto:"].includes(url.protocol)) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          window.easyreadDesktop.openExternal(url.href);
+        }
+        return;
+      }
+      if (url.hash && url.pathname === win.location.pathname && url.search === win.location.search) {
+        if (link.target === "_blank" || win.PR?.jumpTo) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          if (win.PR?.jumpTo) win.PR.jumpTo(decodeURIComponent(url.hash.slice(1)));
+          else win.location.hash = url.hash;
+        }
+        return;
+      }
       if (url.pathname.startsWith("/read/")) {
         e.preventDefault(); e.stopImmediatePropagation(); open(url.href);
       } else if (url.pathname === "/" || url.pathname === "/index.html") {

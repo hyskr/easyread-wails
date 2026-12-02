@@ -126,7 +126,13 @@
       leaf.replaceWith(...leaf.data.split(/(\[\d+\])/).map(part => {
         const match = /^\[(\d+)\]$/.exec(part), src = match && message.sources[Number(match[1]) - 1];
         if (!src) return part;
-        const a = document.createElement("a"); a.href = href(src); a.target = "_blank"; a.rel = "noopener"; a.textContent = part;
+        const a = document.createElement("a");
+        a.className = "chat-source-link";
+        a.dataset.sourcePaper = src.paper;
+        a.dataset.sourceAnchor = src.anchor;
+        a.href = href(src);
+        if (src.paper !== PR.pid) { a.target = "_blank"; a.rel = "noopener"; }
+        a.textContent = part;
         return a;
       }));
     }
@@ -135,7 +141,8 @@
   function references(message) {
     const missing = message.missing?.length ? '<p class="hint">' + PR.esc(PR.t("本次未提供正文：{names}", {names:message.missing.join(" · ")})) + "</p>" : "";
     if (!message.sources?.length) return missing;
-    const entries = message.sources.map(s => "<li>" + (PR.canChat() ? '<a href="' + PR.esc(href(s)) + '" target="_blank" rel="noopener">' + PR.esc(s.title) + "</a>" : PR.esc(s.title)) + "<br>" + PR.esc(s.text) + "</li>");
+    const link = s => '<a class="chat-source-link" data-source-paper="' + PR.esc(s.paper) + '" data-source-anchor="' + PR.esc(s.anchor) + '" href="' + PR.esc(href(s)) + '"' + (s.paper !== PR.pid ? ' target="_blank" rel="noopener"' : '') + ">" + PR.esc(s.title) + "</a>";
+    const entries = message.sources.map(s => "<li>" + (PR.canChat() ? link(s) : PR.esc(s.title)) + "<br>" + PR.esc(s.text) + "</li>");
     return '<details class="cm-sources"><summary>' + PR.esc(PR.t("参考原文（{n} 段）", {n:entries.length})) + "</summary><ol>" + entries.join("") + "</ol></details>" + missing;
   }
   PR.chatSources = {open, scopeName, body, references};

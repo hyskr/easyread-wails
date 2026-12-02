@@ -369,3 +369,50 @@ test("saved attachments use scoped URLs and malformed image paths are ignored", 
   assert.ok(!r.panel.innerHTML.includes("../../config.json"));
   assert.ok(!r.panel.innerHTML.includes("javascript:alert"));
 });
+
+test("same-paper Ask AI citation links jump locally without _blank while cross-paper links open tabs", () => {
+  const jumped = [];
+  const openedTabs = [];
+  const fakeWindow = { PR: {
+    pid: "paperA",
+    canChat: () => true,
+    $: () => ({ querySelector: () => ({}) }),
+    t: (s, v) => v ? s.replace(/\{(\w+)\}/g, (m, k) => v[k]) : s,
+    esc: s => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+    mdBlocks: s => String(s),
+    jumpTo: target => jumped.push(target),
+    openPaperTab: url => openedTabs.push(url),
+    api: async () => ({ categories: [], papers: [] }),
+  }, addEventListener() {} };
+  const fakeDoc = {
+    listeners: new Map(),
+    addEventListener(name, fn) { if (!this.listeners.has(name)) this.listeners.set(name, []); this.listeners.get(name).push(fn); },
+    getElementById: () => null,
+    createElement(tag) {
+      return {
+        tagName: tag.toUpperCase(),
+        dataset: {},
+        _attrs: {},
+        childNodes: [],
+        setAttribute(k, v) { this._attrs[k] = v; },
+        get innerHTML() { return this._html || ""; },
+        set innerHTML(v) { this._html = v; },
+      };
+    },
+  };
+  fakeDoc.body = { append() {} };
+  vm.runInNewContext(source("chat-sources"), {
+    window: fakeWindow,
+    document: fakeDoc,
+    NodeFilter: { SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  });
+  const refHtml = fakeWindow.PR.chatSources.references({
+    sources: [
+      { paper: "paperA", anchor: "p3", title: "Current Paper", text: "Local excerpt" },
+      { paper: "paperB", anchor: "p7", title: "Other Paper", text: "External excerpt" },
+    ],
+  });
+  assert.match(refHtml, /data-source-paper="paperA" data-source-anchor="p3" href="\/read\/paperA#b-p3">Current Paper<\/a>/);
+  assert.match(refHtml, /data-source-paper="paperB" data-source-anchor="p7" href="\/read\/paperB#b-p7" target="_blank" rel="noopener">Other Paper<\/a>/);
+  assert.doesNotMatch(refHtml, /data-source-paper="paperA"[^>]*target="_blank"/);
+});

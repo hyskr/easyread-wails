@@ -339,7 +339,7 @@ func apiRun(ctx context.Context, o Object, prompt string, images []string, emit 
 	}
 	defer res.Body.Close()
 	used := Object{}
-	if emit == nil || !strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") {
+	if emit == nil || !strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "text/event-stream") {
 		var data Object
 		if e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&data); e != nil {
 			return "", used, e

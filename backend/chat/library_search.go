@@ -48,30 +48,92 @@ func searchTerms(s string) map[string]int {
 	}
 	return out
 }
+func joinNonEmptyLines(parts ...string) string {
+	out := []string{}
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func tableMatrixText(v any) string {
+	rows := arr(v)
+	if len(rows) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(rows))
+	for _, r := range rows {
+		cells := []string{}
+		for _, c := range arr(r) {
+			cells = append(cells, fmt.Sprint(c))
+		}
+		if len(cells) > 0 {
+			lines = append(lines, strings.Join(cells, " | "))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func paperPassages(id string, paper, reader M) []passage {
 	rows := []passage{}
+	edits := obj(reader["edits"])
 	for _, v := range arr(paper["blocks"]) {
 		b := obj(v)
 		anchor := str(b["id"])
-		if anchor == "" || b["type"] == "heading" || b["type"] == "reference" {
+		btype := str(b["type"])
+		if anchor == "" || btype == "heading" || btype == "reference" {
 			continue
 		}
-		original := str(b["en"])
-		if original == "" {
-			original = str(b["caption_en"])
-		}
-		translated := str(b["zh"])
-		if translated == "" {
-			translated = str(b["caption_zh"])
-		}
-		if b["type"] == "list" {
+		var original, translated string
+		switch btype {
+		case "list":
+			origLines, zhLines := []string{}, []string{}
 			for _, v := range arr(b["items"]) {
 				it := obj(v)
-				original += "\n" + str(it["en"])
-				translated += "\n" + str(it["zh"])
+				origLines = append(origLines, str(it["en"]))
+				zhLines = append(zhLines, str(it["zh"]))
+			}
+			original = strings.Join(origLines, "\n")
+			translated = strings.Join(zhLines, "\n")
+		case "table":
+			original = joinNonEmptyLines(str(b["caption_en"]), tableMatrixText(b["head"]), tableMatrixText(b["rows"]))
+			capZh := str(b["caption_zh"])
+			if edit, ok := obj(edits[anchor+"#caption"])["zh"].(string); ok {
+				capZh = edit
+			}
+			headZh := tableMatrixText(b["head_zh"])
+			if headZh == "" {
+				headZh = tableMatrixText(b["head"])
+			}
+			rowsZh := tableMatrixText(b["rows_zh"])
+			if rowsZh == "" {
+				rowsZh = tableMatrixText(b["rows"])
+			}
+			translated = joinNonEmptyLines(capZh, headZh, rowsZh)
+		case "figure":
+			original = joinNonEmptyLines(str(b["caption_en"]), str(b["image_en"]))
+			capZh := str(b["caption_zh"])
+			if edit, ok := obj(edits[anchor+"#caption"])["zh"].(string); ok {
+				capZh = edit
+			}
+			imgZh := str(b["image_zh"])
+			if edit, ok := obj(edits[anchor+"#image"])["zh"].(string); ok {
+				imgZh = edit
+			}
+			translated = joinNonEmptyLines(capZh, imgZh)
+		default:
+			original = str(b["en"])
+			if original == "" {
+				original = str(b["caption_en"])
+			}
+			translated = str(b["zh"])
+			if translated == "" {
+				translated = str(b["caption_zh"])
 			}
 		}
-		if edit, ok := obj(obj(reader["edits"])[anchor])["zh"].(string); ok {
+		if edit, ok := obj(edits[anchor])["zh"].(string); ok {
 			translated = edit
 		}
 		seen := map[string]bool{}

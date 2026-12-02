@@ -293,6 +293,25 @@
   /* ---------- 事件 ---------- */
   document.addEventListener("click", async (e) => {
     if (!e.target.closest("#chatpanel")) return;
+    const srcLink = e.target.closest("a.chat-source-link, a[href*='/read/']");
+    if (srcLink) {
+      try {
+        const targetUrl = new URL(srcLink.getAttribute("href") || srcLink.href, location.href);
+        const pathMatch = targetUrl.pathname.match(/^\/read\/([^/]+)$/);
+        const targetPaper = srcLink.dataset.sourcePaper || (pathMatch ? decodeURIComponent(pathMatch[1]) : "");
+        const targetAnchor = srcLink.dataset.sourceAnchor ? "b-" + srcLink.dataset.sourceAnchor : (targetUrl.hash ? decodeURIComponent(targetUrl.hash.slice(1)) : "");
+        if (targetUrl.origin === location.origin && targetPaper === PR.pid && targetAnchor) {
+          e.preventDefault();
+          PR.jumpTo(targetAnchor);
+          return;
+        }
+        if (targetUrl.origin === location.origin && PR.openPaperTab && targetUrl.pathname.startsWith("/read/")) {
+          e.preventDefault();
+          PR.openPaperTab(targetUrl.href);
+          return;
+        }
+      } catch (_) {}
+    }
     const b = e.target.closest("[data-c]");
     if (!b) {
       const menu = (st.menuOpen || st.styleOpen) && !e.target.closest(".ch-menu");

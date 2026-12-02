@@ -32,6 +32,12 @@ class Passage:
         return dict(paper=self.paper, title=self.title, anchor=self.anchor, text=self.text)
 
 
+def _matrix_text(matrix):
+    if not isinstance(matrix, list):
+        return ""
+    return "\n".join(" | ".join(str(cell) for cell in row) for row in matrix if isinstance(row, list))
+
+
 def passages(ws):
     paper = ws.load("paper") or {}
     meta = paper.get("meta") or {}
@@ -39,12 +45,30 @@ def passages(ws):
     edits = (ws.load("reader") or {}).get("edits") or {}
     for block in paper.get("blocks") or []:
         anchor = block.get("id")
-        if not anchor or block.get("type") in {"heading", "reference"}:
+        btype = block.get("type")
+        if not anchor or btype in {"heading", "reference"}:
             continue
         source = block.get("en") or block.get("caption_en") or ""
-        if block.get("type") == "list":
+        if btype == "list":
             source = "\n".join(it.get("en", "") for it in block.get("items", []))
-        translated = edits.get(anchor, {}).get("zh", _block_text(block))
+        elif btype == "table":
+            source = "\n".join(filter(None, [block.get("caption_en") or "", _matrix_text(block.get("head")), _matrix_text(block.get("rows"))]))
+        elif btype == "figure":
+            source = "\n".join(filter(None, [block.get("caption_en") or "", block.get("image_en") or ""]))
+        if btype == "table":
+            cap_edit = edits.get(f"{anchor}#caption", {}).get("zh")
+            cap = cap_edit if cap_edit is not None else (block.get("caption_zh") or block.get("caption_en") or "")
+            head_m = block.get("head_zh") if block.get("head_zh") is not None else block.get("head")
+            rows_m = block.get("rows_zh") if block.get("rows_zh") is not None else block.get("rows")
+            translated = edits.get(anchor, {}).get("zh") or "\n".join(filter(None, [cap, _matrix_text(head_m), _matrix_text(rows_m)]))
+        elif btype == "figure":
+            cap_edit = edits.get(f"{anchor}#caption", {}).get("zh")
+            img_edit = edits.get(f"{anchor}#image", {}).get("zh")
+            cap = cap_edit if cap_edit is not None else (block.get("caption_zh") or block.get("caption_en") or "")
+            img = img_edit if img_edit is not None else (block.get("image_zh") or block.get("image_en") or "")
+            translated = edits.get(anchor, {}).get("zh") or "\n".join(filter(None, [cap, img]))
+        else:
+            translated = edits.get(anchor, {}).get("zh", _block_text(block))
         for text in dict.fromkeys([source, translated]):
             for start in range(0, len(text or ""), 900):
                 excerpt = text[start:start + 900].strip()

@@ -12,3 +12,38 @@ func TestPassageRankingChineseAndDiversity(t *testing.T) {
 		t.Fatal("unrelated result")
 	}
 }
+
+func TestPaperPassagesIndexesTableCellsAndFigureText(t *testing.T) {
+	paper := M{
+		"blocks": []any{
+			M{
+				"id":         "t1",
+				"type":       "table",
+				"caption_en": "Table 1.",
+				"caption_zh": "表 1。",
+				"head":       []any{[]any{"Architecture", "Throughput"}},
+				"rows":       []any{[]any{"FlashTransformer", "420 tok/s"}},
+				"head_zh":    []any{[]any{"架构", "吞吐量"}},
+				"rows_zh":    []any{[]any{"闪存变换器", "420 tok/s"}},
+			},
+			M{
+				"id":         "f1",
+				"type":       "figure",
+				"caption_en": "Figure 1.",
+				"image_en":   "Sparse Routing Gate",
+				"image_zh":   "稀疏路由门控",
+			},
+		},
+	}
+	reader := M{"edits": M{"t1#caption": M{"zh": "表 1（修订）"}}}
+	ps := paperPassages("p1", paper, reader)
+	if len(rankPassages(ps, "FlashTransformer")) == 0 || len(rankPassages(ps, "闪存变换器")) == 0 {
+		t.Fatalf("expected table cells indexed in %#v", ps)
+	}
+	if len(rankPassages(ps, "稀疏路由门控")) == 0 || len(rankPassages(ps, "Routing")) == 0 {
+		t.Fatalf("expected figure image text indexed in %#v", ps)
+	}
+	if len(rankPassages(ps, "修订")) == 0 {
+		t.Fatalf("expected caption edit indexed in %#v", ps)
+	}
+}

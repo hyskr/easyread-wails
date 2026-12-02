@@ -169,6 +169,32 @@ func (a *App) Save(filename, data string) (bool, error) {
 	result, err := a.Export(exportPayload{Filename: filename, Data: data})
 	return result == true, err
 }
+
+func validateExternalURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "mailto" {
+		return "", fmt.Errorf("unsupported external URL scheme: %q", u.Scheme)
+	}
+	if (scheme == "http" || scheme == "https") && u.Host == "" {
+		return "", errors.New("external URL missing host")
+	}
+	return u.String(), nil
+}
+
+func (a *App) OpenExternal(raw string) (bool, error) {
+	target, err := validateExternalURL(raw)
+	if err != nil {
+		return false, err
+	}
+	if a.ctx != nil {
+		wr.BrowserOpenURL(a.ctx, target)
+	}
+	return true, nil
+}
 func (a *App) stopService() error {
 	client := &http.Client{Timeout: 10 * time.Second}
 	r, e := client.Get(a.url + "/api/library")

@@ -82,15 +82,22 @@
       try { await run(); } catch (err) { PR.toast(PR.esc(err.message)); }
     }});
     if (b.type === "table") return [action(PR.t("复制表格"), "copy", async () => {
-      const {head, rows} = PR.tableParts(b);
-      const cell = value => PR.plain(String(value ?? "")).replace(/[\t\r\n]+/g, " ");
-      const text = [...head,...rows].map(row => row.map(cell).join("\t")).join("\n");
-      if (window.easyreadDesktop?.copyTable) await window.easyreadDesktop.copyTable(text);
-      else await navigator.clipboard.writeText(text);
+      if (PR.mediaExport?.copyTable) {
+        await PR.mediaExport.copyTable(b);
+      } else {
+        const {head, rows} = PR.tableParts(b);
+        const cell = value => PR.plain(String(value ?? "")).replace(/[\t\r\n]+/g, " ");
+        const text = [...head,...rows].map(row => row.map(cell).join("\t")).join("\n");
+        if (window.easyreadDesktop?.copyTable) await window.easyreadDesktop.copyTable(text);
+        else await navigator.clipboard.writeText(text);
+      }
       PR.toast(PR.t("已复制"));
     })];
     if (!b.src) return [];
     return [action(PR.t("复制图片"),"copy",async () => {
+      if (PR.mediaExport?.copyFigureBlob) {
+        await PR.mediaExport.copyFigureBlob(pngImage(b)); PR.toast(PR.t("已复制")); return;
+      }
       if (window.easyreadDesktop?.copyImage) {
         const png = await pngImage(b);
         const data = await new Promise((resolve,reject) => {

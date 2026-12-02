@@ -47,3 +47,18 @@ func TestShutdownAcceptsIdleBackend(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOpenExternalRejectsUnsafeSchemes(t *testing.T) {
+	for _, valid := range []string{"https://arxiv.org/abs/2401.00001", "HTTP://example.com/a", "mailto:test@example.com"} {
+		got, err := validateExternalURL(valid)
+		if err != nil || got == "" {
+			t.Fatalf("expected valid external URL for %q, got %q err=%v", valid, got, err)
+		}
+	}
+	var a App
+	for _, bad := range []string{"file:///etc/passwd", "javascript:alert(1)", "https://", "data:text/html,hi", ""} {
+		if ok, err := a.OpenExternal(bad); ok || err == nil {
+			t.Fatalf("expected error for %q, got ok=%v err=%v", bad, ok, err)
+		}
+	}
+}

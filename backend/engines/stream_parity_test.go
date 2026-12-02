@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -142,5 +145,113 @@ func TestAuthFailureNeverUsesStreamFallback(t *testing.T) {
 	_, e := Stream(context.Background(), Object{"engine": "openai", "openai": Object{"base_url": s.URL, "model": "test"}}, "p", "", nil, func(string) error { return nil })
 	if e == nil || calls.Load() != 1 {
 		t.Fatal(e, calls.Load())
+	}
+}
+
+func TestCaseInsensitiveSSEContentType(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "Text/Event-Stream; charset=utf-8")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"live\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer s.Close()
+	var chunks []string
+	_, e := Stream(context.Background(), Object{"engine": "openai", "openai": Object{"base_url": s.URL, "model": "test"}}, "p", "", nil, func(s string) error {
+		chunks = append(chunks, s)
+		return nil
+	})
+	if e != nil || strings.Join(chunks, "") != "live" || len(chunks) != 1 {
+		t.Fatalf("chunks=%v err=%v", chunks, e)
+	}
+}
+
+func TestCodexAndAgyIncrementalStreamingNoDuplication(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell fake executable fixture")
+	}
+	t.Run("codex-updated-and-completed", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "codex")
+		script := "#!/bin/sh\ncat >/dev/null\n" +
+			"printf '%s\\n' '{\"type\":\"item.updated\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Hello\"}}'\n" +
+			"printf '%s\\n' '{\"type\":\"item.updated\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Hello world\"}}'\n" +
+			"printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Hello world\"}}'\n"
+		if err := os.WriteFile(p, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		var chunks []string
+		var streamed strings.Builder
+		got, _, err := cliRun(context.Background(), Object{"engine": "codex", "codex": Object{"command": p}}, "prompt", "", nil, func(s string) error {
+			chunks = append(chunks, s)
+			streamed.WriteString(s)
+			return nil
+		})
+		if err != nil || got != "Hello world" || streamed.String() != "Hello world" || len(chunks) != 2 {
+			t.Fatalf("got=%q streamed=%q chunks=%v err=%v", got, streamed.String(), chunks, err)
+		}
+	})
+	t.Run("codex-delta-and-completed", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "codex")
+		script := "#!/bin/sh\ncat >/dev/null\n" +
+			"printf '%s\\n' '{\"type\":\"item.agent_message.delta\",\"item_id\":\"m1\",\"delta\":\"Hello\"}'\n" +
+			"printf '%s\\n' '{\"type\":\"item.agent_message.delta\",\"item_id\":\"m1\",\"delta\":\" world\"}'\n" +
+			"printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Hello world\"}}'\n"
+		if err := os.WriteFile(p, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		var chunks []string
+		got, _, err := cliRun(context.Background(), Object{"engine": "codex", "codex": Object{"command": p}}, "prompt", "", nil, func(s string) error {
+			chunks = append(chunks, s)
+			return nil
+		})
+		if err != nil || got != "Hello world" || strings.Join(chunks, "") != "Hello world" || len(chunks) != 2 {
+			t.Fatalf("got=%q chunks=%v err=%v", got, chunks, err)
+		}
+	})
+	t.Run("agy-assistant-and-result", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "agy")
+		script := "#!/bin/sh\ncat >/dev/null\n" +
+			"printf '%s\\n' '{\"event\":\"assistant\",\"text\":\"Hello\"}'\n" +
+			"printf '%s\\n' '{\"event\":\"assistant\",\"text\":\"Hello world\"}'\n" +
+			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Hello world\"}}'\n"
+		if err := os.WriteFile(p, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		var chunks []string
+		got, _, err := cliRun(context.Background(), Object{"engine": "agy", "agy": Object{"command": p}}, "prompt", "", nil, func(s string) error {
+			chunks = append(chunks, s)
+			return nil
+		})
+		if err != nil || got != "Hello world" || strings.Join(chunks, "") != "Hello world" || len(chunks) != 2 {
+			t.Fatalf("got=%q chunks=%v err=%v", got, chunks, err)
+		}
+	})
+}
+
+func TestCodexChatStagesRegularExtractTxtWithoutSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell fake executable fixture")
+	}
+	cwd := t.TempDir()
+	extractDir := filepath.Join(cwd, "extract")
+	if err := os.MkdirAll(extractDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(cwd, "paper.json"), []byte(`{"blocks":[]}`), 0600)
+	_ = os.WriteFile(filepath.Join(extractDir, "page-001.txt"), []byte("Page 1 body"), 0600)
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(secret, []byte("SECRET"), 0600)
+	_ = os.Symlink(secret, filepath.Join(extractDir, "page-002.txt"))
+
+	p := filepath.Join(t.TempDir(), "codex")
+	script := "#!/bin/sh\ncat >/dev/null\n" +
+		"if [ -f extract/page-001.txt ] && [ ! -e extract/page-002.txt ]; then\n" +
+		"  printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}'\n" +
+		"else\n" +
+		"  printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"bad\"}}'\n" +
+		"fi\n"
+	_ = os.WriteFile(p, []byte(script), 0700)
+	got, _, err := cliRun(context.Background(), Object{"engine": "codex", "codex": Object{"command": p, "_chat": true}}, "question", cwd, nil, nil)
+	if err != nil || got != "ok" {
+		t.Fatalf("got=%q err=%v", got, err)
 	}
 }

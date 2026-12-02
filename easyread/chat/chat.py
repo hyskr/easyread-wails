@@ -38,8 +38,10 @@ def _source_text(block: dict) -> str:
         return "\n".join("- " + (item.get("en") or item.get("zh", "")) for item in block.get("items", []))
     text = block.get("en") or block.get("caption_en") or _block_text(block)
     if block.get("type") == "table":
-        rows = block.get("head", []) + block.get("rows", [])
-        text += "\n" + "\n".join(" | ".join(str(cell) for cell in row) for row in rows)
+        rows = (block.get("head") or []) + (block.get("rows") or [])
+        text += "\n" + "\n".join(" | ".join(str(cell) for cell in row) for row in rows if isinstance(row, list))
+    elif block.get("type") == "figure" and block.get("image_en"):
+        text = "\n".join(filter(None, [text, block.get("image_en")]))
     return text
 
 
