@@ -78,6 +78,20 @@ func TestDownloadedUpdatePreparesAutomaticInstall(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "ready"), []byte("99.0.0"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	aBroken := &App{}
+	if err := aBroken.InstallUpdate(); err == nil || aBroken.cachedUpdate() != "" {
+		t.Fatal("incomplete bundle remained ready")
+	}
+	contents := filepath.Join(dir, "EasyRead Wails.app", "Contents")
+	if err := os.MkdirAll(contents, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), []byte("<plist/>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ready"), []byte("99.0.0"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	// An existing save request prevents this unit test from invoking the native window.
 	a := &App{quitPhase: "waiting"}
 	a.installDownloadedUpdate()

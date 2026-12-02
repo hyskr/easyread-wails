@@ -82,13 +82,21 @@ func (a *App) InstallUpdate() error {
 	if v == "" {
 		return fmt.Errorf("没有已下载的更新")
 	}
+	dir := filepath.Join(updateCache(), v)
+	source := filepath.Join(dir, "EasyRead Wails.app")
+	if _, err := os.Stat(filepath.Join(source, "Contents", "Info.plist")); err != nil {
+		if os.IsNotExist(err) {
+			os.Remove(filepath.Join(dir, "ready"))
+		}
+		return fmt.Errorf("更新包缺少应用信息，请重新下载：%w", err)
+	}
 	binary, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	a.installMu.Lock()
-	a.installDir = filepath.Join(updateCache(), v)
-	a.installSource = filepath.Join(a.installDir, "EasyRead Wails.app")
+	a.installDir = dir
+	a.installSource = source
 	a.installTarget = filepath.Clean(filepath.Join(filepath.Dir(binary), "../.."))
 	a.installMu.Unlock()
 	a.updateProgress("正在保存笔记，准备安装", 0, 0)
@@ -242,6 +250,9 @@ func unpackUpdate(zipPath, dir string) error {
 			err = fmt.Errorf("更新包缺少可执行文件")
 		}
 	}
+	if err == nil {
+		_, err = os.Stat(filepath.Join(stage, app, "Contents", "Info.plist"))
+	}
 	if err != nil {
 		// Keep a usable archive when extraction failed for a local reason (such as a full disk).
 		if readableUpdateZIP(zipPath) {
@@ -265,10 +276,13 @@ func readableUpdateZIP(path string) bool {
 		return false
 	}
 	defer archive.Close()
-	appBinary := false
+	appBinary, appInfo := false, false
 	for _, file := range archive.File {
 		if file.Name == "EasyRead Wails.app/Contents/MacOS/EasyRead Wails" && file.Mode().IsRegular() && file.Mode().Perm()&0111 != 0 {
 			appBinary = true
+		}
+		if file.Name == "EasyRead Wails.app/Contents/Info.plist" && file.Mode().IsRegular() && file.UncompressedSize64 > 0 {
+			appInfo = true
 		}
 		r, err := file.Open()
 		if err != nil {
@@ -280,14 +294,14 @@ func readableUpdateZIP(path string) bool {
 			return false
 		}
 	}
-	return appBinary
+	return appBinary && appInfo
 }
 
 // Both renames stay on the installed application's volume. Keep the old app
 // until the new bundle is in place and Launch Services accepts it.
 const installScript = `while kill -0 "$1" 2>/dev/null; do sleep 1; done
 stage=$(mktemp -d "$(dirname "$3")/.easyread-update.XXXXXX") || { open "$3"; exit 1; }
-if ! ditto "$2" "$stage/new.app"; then rm -rf "$stage"; open "$3"; exit 1; fi
+if ! ditto "$2" "$stage/new.app" || ! codesign --verify --deep --strict "$stage/new.app"; then rm -rf "$stage"; open "$3"; exit 1; fi
 if ! mv "$3" "$stage/previous.app"; then rm -rf "$stage"; open "$3"; exit 1; fi
 if mv "$stage/new.app" "$3"; then
     if open "$3"; then rm -rf "$stage"; exit 0; fi

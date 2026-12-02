@@ -8,7 +8,7 @@ import (
 )
 
 func TestInstallationRestoresPreviousBundle(t *testing.T) {
-	for _, failure := range []string{"copy", "launch", "none"} {
+	for _, failure := range []string{"copy", "invalid", "launch", "none"} {
 		t.Run(failure, func(t *testing.T) {
 			dir := t.TempDir()
 			target := filepath.Join(dir, "EasyRead Wails.app")
@@ -18,7 +18,7 @@ func TestInstallationRestoresPreviousBundle(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(target, "original"), nil, 0600); err != nil {
 				t.Fatal(err)
 			}
-			commands := map[string]string{"ditto": "mkdir -p \"$2\"; touch \"$2/new\"; test \"$FAIL\" != copy", "open": "test \"$FAIL\" != launch || test -f \"$1/original\""}
+			commands := map[string]string{"codesign": `test "$FAIL" != invalid`, "ditto": "mkdir -p \"$2\"; touch \"$2/new\"; test \"$FAIL\" != copy", "open": "test \"$FAIL\" != launch || test -f \"$1/original\""}
 			for name, body := range commands {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0700); err != nil {
 					t.Fatal(err)

@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export WAILS_VERSION="${WAILS_VERSION:-1.5.2}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 npm run build:editor
 node scripts/build_backend.cjs
 go run scripts/wails_icon.go
