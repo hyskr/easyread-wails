@@ -69,11 +69,9 @@ func retranslateWholeTable(ctx context.Context, ws *store.Workspace, cfg, paper,
 	page := Num(original["page"])
 	seams := tableSeams(ws.Root, []int{page})
 	for n, seam := range seams {
-		matched, err := seamBlock(List(paper["blocks"]), page, seam)
-		if err == nil && matched["id"] != id {
+		matched, err := seamBlock([]any{original}, page, seam)
+		if err != nil || matched["id"] != id {
 			delete(seams, n)
-		} else if err != nil {
-			return err
 		}
 	}
 	fixed := clone(original)
@@ -134,9 +132,11 @@ func retranslateWholeTable(ctx context.Context, ws *store.Workspace, cfg, paper,
 		}
 		nextMatrices[f+"_zh"] = cleanMatrixMarkers(val)
 	}
-	fixed["rows_zh"] = nextMatrices["rows_zh"]
-	if err := validateSeamTranslations([]any{fixed}, []int{page}, seams); err != nil {
-		return err
+	if len(seams) != 0 && nextMatrices["rows_zh"] != nil {
+		fixed["rows_zh"] = nextMatrices["rows_zh"]
+		if err := validateSeamTranslations([]any{fixed}, []int{page}, seams); err != nil {
+			return err
+		}
 	}
 	watchFields := []string{"caption_en", "caption_zh", "head", "head_zh", "rows", "rows_zh"}
 	return ws.Update("paper", func(p Object) error {

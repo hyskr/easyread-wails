@@ -121,3 +121,26 @@ func TestContinuedTableReadAndRetranslate(t *testing.T) {
 		t.Fatal("joined unrelated table numbers")
 	}
 }
+
+func TestStripContinuedSuffixPreventsDoubleContinuedLabel(t *testing.T) {
+	seam := tableSeam{
+		number:    "1",
+		nextLabel: "Next theory",
+		labels:    []string{"Theory", "Insights"},
+		tail:      []string{"Prospect Theory (continued)", "Middle of insight."},
+		carry:     []string{"", "Final part of insight."},
+	}
+	curr := Object{
+		"type":       "table",
+		"page":       9,
+		"caption_en": "Table 1 (continued)",
+		"head":       []any{[]any{"Theory", "Insights"}},
+		"rows":       []any{[]any{"Next theory", "Next insight."}},
+	}
+	if err := applyTableSeams([]any{curr}, []int{9}, map[int]tableSeam{9: seam}); err != nil {
+		t.Fatal(err)
+	}
+	if got := Str(List(List(curr["rows"])[0])[0]); got != "Prospect Theory (continued)" {
+		t.Fatalf("expected single continued suffix, got %q", got)
+	}
+}

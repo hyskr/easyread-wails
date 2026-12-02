@@ -133,12 +133,13 @@ func physicalTable(root string, page int) (tablePage, bool) {
 					break
 				}
 				x := line[i].x
+				want := tableKey(h)
 				key := ""
-				for i < len(line) && len(key) < len(tableKey(h)) {
+				for i < len(line) && len(key) < len(want) {
 					key += tableKey(line[i].text)
 					i++
 				}
-				if key != tableKey(h) {
+				if key != want {
 					break
 				}
 				cols = append(cols, x)
@@ -196,9 +197,26 @@ func startsWithContinuedTable(text string) bool {
 	return hasContinuationHeading(strings.Join(lines[:min(6, len(lines))], "\n"))
 }
 
+var trailingContinuedRE = regexp.MustCompile(`(?i)\s*(?:\(\s*cont(?:inued|[’']?d)?\s*\)|（\s*续\s*）)\s*$`)
+
+func stripContinuedSuffix(s string) string {
+	return strings.TrimSpace(trailingContinuedRE.ReplaceAllString(s, ""))
+}
+
 func tableSeams(root string, pages []int) map[int]tableSeam {
 	out := map[int]tableSeam{}
 	seen := map[int]bool{}
+	cache := map[int]tablePage{}
+	okCache := map[int]bool{}
+	loadPage := func(page int) (tablePage, bool) {
+		if ok, cached := okCache[page]; cached {
+			return cache[page], ok
+		}
+		tp, ok := physicalTable(root, page)
+		cache[page] = tp
+		okCache[page] = ok
+		return tp, ok
+	}
 	for _, p := range pages {
 		for _, n := range []int{p, p + 1} {
 			if n <= 1 || seen[n] {
@@ -208,11 +226,11 @@ func tableSeams(root string, pages []int) map[int]tableSeam {
 			if !hasContinuationHeading(sourceText(root, n)) {
 				continue
 			}
-			cur, ok := physicalTable(root, n)
+			cur, ok := loadPage(n)
 			if !ok || !cur.continued {
 				continue
 			}
-			prev, ok := physicalTable(root, n-1)
+			prev, ok := loadPage(n - 1)
 			if !ok || prev.number != cur.number || !strings.EqualFold(strings.Join(prev.labels, "|"), strings.Join(cur.labels, "|")) {
 				continue
 			}
@@ -308,7 +326,7 @@ func applyTableSeams(blocks []any, pages []int, seams map[int]tableSeam) error {
 					return fmt.Errorf("page %d: malformed continuation row", p)
 				}
 				name := tableKey(Str(r[0]))
-				owner := tableKey(s.tail[0])
+				owner := tableKey(stripContinuedSuffix(s.tail[0]))
 				if name != "" && name != owner && name != owner+"continued" && name != "continued" {
 					return fmt.Errorf("page %d: unexpected row %q before %q", p, r[0], s.nextLabel)
 				}
@@ -318,7 +336,7 @@ func applyTableSeams(blocks []any, pages []int, seams map[int]tableSeam) error {
 				return fmt.Errorf("page %d: missing row %q after continued table row", p, s.nextLabel)
 			}
 			carry := append([]string(nil), s.carry...)
-			carry[0] = s.tail[0] + " (continued)"
+			carry[0] = stripContinuedSuffix(s.tail[0]) + " (continued)"
 			if first != 1 || !matchesTableRow(rows[0], carry) {
 				b["rows"] = append([]any{matrixRow(carry)}, rows[first:]...)
 				delete(b, "rows_zh")
@@ -355,7 +373,7 @@ func validateSeamTranslations(blocks []any, pages []int, seams map[int]tableSeam
 				return err
 			}
 			rows := List(b["rows"])
-			if !sameMatrixShape(b["rows"], b["rows_zh"]) {
+			if len(rows) == 0 || !sameMatrixShape(b["rows"], b["rows_zh"]) {
 				return fmt.Errorf("continued table %s on page %d lacks matching translated rows", s.number, p)
 			}
 			i := 0
