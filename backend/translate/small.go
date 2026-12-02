@@ -66,6 +66,20 @@ func retranslateWholeTable(ctx context.Context, ws *store.Workspace, cfg, paper,
 	if Str(original["type"]) != "table" {
 		return errors.New("block is not a table")
 	}
+	page := Num(original["page"])
+	seams := tableSeams(ws.Root, []int{page})
+	for n, seam := range seams {
+		matched, err := seamBlock(List(paper["blocks"]), page, seam)
+		if err == nil && matched["id"] != id {
+			delete(seams, n)
+		} else if err != nil {
+			return err
+		}
+	}
+	fixed := clone(original)
+	if err := applyTableSeams([]any{fixed}, []int{page}, seams); err != nil {
+		return err
+	}
 	orig := Object{}
 	prev := Object{}
 	if capEn := Str(original["caption_en"]); capEn != "" {
@@ -74,10 +88,10 @@ func retranslateWholeTable(ctx context.Context, ws *store.Workspace, cfg, paper,
 		prev["caption"] = Str(original["caption_zh"])
 	}
 	for _, f := range []string{"head", "rows"} {
-		if len(List(original[f])) > 0 {
-			orig[f] = original[f]
-			if original[f+"_zh"] != nil {
-				prev[f] = original[f+"_zh"]
+		if len(List(fixed[f])) > 0 {
+			orig[f] = fixed[f]
+			if fixed[f+"_zh"] != nil {
+				prev[f] = fixed[f+"_zh"]
 			}
 		}
 	}
@@ -120,6 +134,10 @@ func retranslateWholeTable(ctx context.Context, ws *store.Workspace, cfg, paper,
 		}
 		nextMatrices[f+"_zh"] = cleanMatrixMarkers(val)
 	}
+	fixed["rows_zh"] = nextMatrices["rows_zh"]
+	if err := validateSeamTranslations([]any{fixed}, []int{page}, seams); err != nil {
+		return err
+	}
 	watchFields := []string{"caption_en", "caption_zh", "head", "head_zh", "rows", "rows_zh"}
 	return ws.Update("paper", func(p Object) error {
 		for _, x := range List(p["blocks"]) {
@@ -131,6 +149,9 @@ func retranslateWholeTable(ctx context.Context, ws *store.Workspace, cfg, paper,
 				if !reflect.DeepEqual(b[wf], original[wf]) {
 					return errors.New("block changed while translating; result not published")
 				}
+			}
+			if len(seams) != 0 {
+				b["rows"] = fixed["rows"]
 			}
 			if nextCaption != nil {
 				b["caption_zh"] = *nextCaption

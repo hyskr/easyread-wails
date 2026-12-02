@@ -793,6 +793,9 @@ func field(b Object, key string) (Object, string, error) {
 	return Obj(items[i]), "zh", nil
 }
 func Fill(ws *store.Workspace, data, baseline, todo Object, pages []int) error {
+	return fillPages(ws, data, baseline, todo, pages, nil)
+}
+func fillPages(ws *store.Workspace, data, baseline, todo Object, pages []int, seams map[int]tableSeam) error {
 	missing := []string{}
 	got := Obj(data["zh"])
 	err := ws.Update("paper", func(p Object) error {
@@ -805,6 +808,25 @@ func Fill(ws *store.Workspace, data, baseline, todo Object, pages []int) error {
 		for _, x := range List(baseline["blocks"]) {
 			b := Obj(x)
 			before[Str(b["id"])] = b
+		}
+		if len(seams) > 0 {
+			for id, b := range by {
+				page := Num(b["page"])
+				if b["type"] != "table" || !contains(pages, page) {
+					continue
+				}
+				if !reflect.DeepEqual(before[id], b) {
+					return fmt.Errorf("table %s changed during translation", id)
+				}
+			}
+			if err := applyTableSeams(List(p["blocks"]), pages, seams); err != nil {
+				return err
+			}
+			for id, b := range by {
+				if b["type"] == "table" && contains(pages, Num(b["page"])) {
+					before[id] = clone(b)
+				}
+			}
 		}
 		left := map[int]bool{}
 		for key := range todo {
@@ -855,6 +877,9 @@ func Fill(ws *store.Workspace, data, baseline, todo Object, pages []int) error {
 			if !left[n] {
 				complete = append(complete, n)
 			}
+		}
+		if err := validateSeamTranslations(List(p["blocks"]), complete, seams); err != nil {
+			return err
 		}
 		mergeExtras(p, data, baseline)
 		markPages(p, complete, false)

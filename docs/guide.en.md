@@ -200,3 +200,5 @@ After starting an update download, close Settings and continue reading. When dow
 Select translated text and choose **Locate original sentence** to reveal its aligned source. For edited text or papers without sentence alignment, the reader reveals the corresponding paragraph. Select an equation reference and choose **Link to equation** to pick its target by page and preview. Hover to preview, click to jump, or right-click to change or remove the link. Links are saved with annotations and included in offline HTML exports.
 
 The figure or table context menu and sidebar preview offer **Copy image**, **Save original image**, or **Copy table**. Copied tables use tab-separated columns for spreadsheet pasting.
+
+For text-based PDF tables with a continuation caption and matching column headers, Wails preserves the physical page boundary. Text continuing a cell appears in the first row on the next page with its owner marked “continued.” Retranslate the affected pages or use the table menu on each affected fragment to repair earlier translations.

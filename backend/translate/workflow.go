@@ -430,9 +430,13 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 		return e
 	}
 	baseline := clone(paper)
+	seams := tableSeams(ws.Root, pages)
 	var todo Object
 	empty := []int{}
 	if !read && contains(ints(Obj(paper["translation"])["en_pages"]), pages[0]) {
+		if err := applyTableSeams(List(paper["blocks"]), pages, seams); err != nil {
+			return err
+		}
 		blocks := []any{}
 		for _, x := range List(paper["blocks"]) {
 			if contains(pages, Num(Obj(x)["page"])) {
@@ -455,7 +459,7 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 			if len(empty) > 0 && !ContinuationCovered(ctx, ws, empty, false) {
 				return &emptyBatch{empty}
 			}
-			return Fill(ws, Object{}, baseline, todo, pages)
+			return fillPages(ws, Object{}, baseline, todo, pages, seams)
 		}
 	}
 	prompt, images := Prompt(ws, cfg, paper, pages, read, todo)
@@ -470,11 +474,11 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 		if Bool(options["front"]) {
 			prompt = FrontContext(ws.Root, pages[0]) + prompt
 		}
-		if Bool(options["skip_head"]) {
+		if _, continued := seams[pages[0]]; !continued && Bool(options["skip_head"]) {
 			prompt += "\nThe preceding page is being processed concurrently. Its final paragraph owns the continuation at the top of this batch: skip only that incomplete leading continuation, preserving all new paragraphs, footnotes, equations, tables and figures."
 		}
 		next := pages[len(pages)-1] + 1
-		if text := sourceText(ws.Root, next); text != "" {
+		if text := sourceText(ws.Root, next); text != "" && !startsWithContinuedTable(text) {
 			r := []rune(text)
 			if !Bool(options["next_owner"]) && len(r) > 1500 {
 				r = r[:1500]
@@ -485,6 +489,18 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 		if prev != nil {
 			raw, _ := json.Marshal(prev)
 			prompt += "\nPrevious adjacent paragraph already saved (context only, never repeat it):\n" + string(raw)
+		}
+		for _, page := range pages {
+			if seam, ok := seams[page]; ok {
+				cells := append([]string(nil), seam.carry...)
+				cells[0] = seam.tail[0] + " (continued)"
+				encoded, _ := json.Marshal(cells)
+				prompt += fmt.Sprintf("\nPage %d table %s: include this first continuation row exactly once, before %q. Translate all its nonempty cells: %s", page, seam.number, seam.nextLabel, encoded)
+			}
+			if seam, ok := seams[page+1]; ok {
+				encoded, _ := json.Marshal(seam.tail)
+				prompt += fmt.Sprintf("\nPage %d table %s: the last row ends on this physical page. Preserve these cells; never append the next page's opening: %s", page, seam.number, encoded)
+			}
 		}
 		if correction := Str(options["correction"]); correction != "" {
 			prompt += "\nWhen retrying this batch, follow these page-verified sentence ownership instructions with higher priority than the general page-opening rule above:\n" + correction
@@ -527,7 +543,7 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 			return loadErr
 		}
 		UnifyTermsWithSources(current, data, todo)
-		fillErr := Fill(ws, data, baseline, todo, keep)
+		fillErr := fillPages(ws, data, baseline, todo, keep, seams)
 		mergeLock.Unlock()
 		if e = fillErr; e != nil {
 			return e
@@ -558,6 +574,9 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 	data, e = Normalize(data, pages, taken)
 	if e != nil {
 		return e
+	}
+	if err := applyTableSeams(List(data["blocks"]), pages, seams); err != nil {
+		return err
 	}
 	if len(List(data["blocks"])) == 0 && len(List(data["references"])) == 0 {
 		if ContinuationCovered(ctx, ws, pages, read) {
@@ -609,6 +628,11 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 	if !read && len(keep) > 0 {
 		if e = translateTableFields(ctx, ws, cfg, paper, data, keep, usage); e != nil {
 			return e
+		}
+	}
+	if !read {
+		if err := validateSeamTranslations(List(data["blocks"]), keep, seams); err != nil {
+			return err
 		}
 	}
 	UnifyTerms(paper, data)
