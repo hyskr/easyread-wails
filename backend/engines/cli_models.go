@@ -1,13 +1,70 @@
 package engines
 
 import (
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
+
+var (
+	codexCatalogMu   sync.Mutex
+	codexCatalogLast = map[string]struct {
+		at     time.Time
+		models []any
+	}{}
+)
+
+func codexCatalogModels(home string, options Object, force bool) []any {
+	exe := ""
+	if options != nil {
+		exe = cliPath("codex", options)
+	}
+	if exe != "" {
+		key := exe + "\x00" + home
+		codexCatalogMu.Lock()
+		entry, ok := codexCatalogLast[key]
+		need := !ok || force || time.Since(entry.at) >= 300*time.Second
+		previous := entry.models
+		codexCatalogMu.Unlock()
+		if need {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "debug", "models")
+			cmd.Dir = os.TempDir()
+			configureProcess(cmd)
+			if out, err := cmd.Output(); err == nil {
+				var parsed Object
+				if json.Unmarshal(out, &parsed) == nil {
+					if rows := arr(parsed["models"]); len(rows) > 0 {
+						for _, v := range rows {
+							if m := obj(v); m["visibility"] == "list" && str(m["slug"]) != "" {
+								previous = rows
+								break
+							}
+						}
+					}
+				}
+			}
+			codexCatalogMu.Lock()
+			codexCatalogLast[key] = struct {
+				at     time.Time
+				models []any
+			}{at: time.Now(), models: previous}
+			codexCatalogMu.Unlock()
+		}
+		if len(previous) > 0 {
+			return previous
+		}
+	}
+	return arr(readObject(filepath.Join(home, "models_cache.json"))["models"])
+}
 
 func DetectMap(cfg Object) Object {
 	out := Object{}
@@ -74,6 +131,10 @@ func Pretty(model string) string {
 	return s
 }
 func CLIModels(cfg Object) Object {
+	return CLIModelsWithOptions(cfg, nil, false)
+}
+
+func CLIModelsWithOptions(cfg Object, codexOptions Object, fresh bool) Object {
 	out := Object{}
 	home, _ := os.UserHomeDir()
 	settings := readObject(filepath.Join(home, ".claude", "settings.json"))
@@ -96,9 +157,8 @@ func CLIModels(cfg Object) Object {
 		aliases = append(aliases, Object{"id": a, "name": []string{"Opus", "Sonnet", "Haiku"}[i], "desc": []string{"最强", "快、省", "最快最省"}[i], "actual": Pretty(str(seen[a]))})
 	}
 	out["claude"] = Object{"default": Pretty(model), "configured_reasoning": effort, "models": aliases}
-	cache := readObject(filepath.Join(codexHome(), "models_cache.json"))
 	rows := []Object{}
-	for _, v := range arr(cache["models"]) {
+	for _, v := range codexCatalogModels(codexHome(), codexOptions, fresh) {
 		m := obj(v)
 		if m["visibility"] == "list" && str(m["slug"]) != "" {
 			rows = append(rows, m)
@@ -115,7 +175,13 @@ func CLIModels(cfg Object) Object {
 		return a < b
 	})
 	models := []Object{}
+	hasDefault := false
+	defaultSlug := codexConfigValue("model")
 	for _, m := range rows {
+		slug := str(m["slug"])
+		if slug == defaultSlug {
+			hasDefault = true
+		}
 		levels := []string{}
 		for _, r := range arr(m["supported_reasoning_levels"]) {
 			if e := str(obj(r)["effort"]); e != "" {
@@ -124,11 +190,14 @@ func CLIModels(cfg Object) Object {
 		}
 		name := str(m["display_name"])
 		if name == "" {
-			name = str(m["slug"])
+			name = slug
 		}
-		models = append(models, Object{"id": m["slug"], "name": name, "desc": str(m["description"]), "reasoning_levels": levels, "default_reasoning": str(m["default_reasoning_level"])})
+		models = append(models, Object{"id": slug, "name": name, "desc": str(m["description"]), "reasoning_levels": levels, "default_reasoning": str(m["default_reasoning_level"])})
 	}
-	out["codex"] = Object{"default": codexConfigValue("model"), "configured_reasoning": codexConfigValue("model_reasoning_effort"), "configured_tier": codexConfigValue("service_tier"), "models": models}
+	if defaultSlug != "" && !hasDefault {
+		models = append([]Object{{"id": defaultSlug, "name": defaultSlug, "desc": "", "reasoning_levels": []string{}, "default_reasoning": ""}}, models...)
+	}
+	out["codex"] = Object{"default": defaultSlug, "configured_reasoning": codexConfigValue("model_reasoning_effort"), "configured_tier": codexConfigValue("service_tier"), "models": models}
 	for _, engine := range CLIEngines {
 		if out[engine] == nil {
 			out[engine] = Object{"default": "", "models": []Object{}, "configured_reasoning": str(obj(cfg[engine])["reasoning_effort"]), "configured_tier": str(obj(cfg[engine])["service_tier"])}

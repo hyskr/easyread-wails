@@ -142,9 +142,14 @@ def unify(glossary: list[dict], data: dict, en_of: dict | None = None) -> list[t
             if isinstance(it, dict) and isinstance(it.get("zh"), str):
                 it["zh"] = fix(it["zh"], swaps, str(it.get("en") or ""))
         if b.get("type") == "table":
-            for f in ("head", "rows"):
-                if isinstance(b.get(f), list):
-                    b[f] = cells(b[f], swaps)
+            if b.get("head_zh") is not None or b.get("rows_zh") is not None:
+                for f in ("head_zh", "rows_zh"):
+                    if isinstance(b.get(f), list):
+                        b[f] = cells(b[f], swaps)
+            else:
+                for f in ("head", "rows"):
+                    if isinstance(b.get(f), list):
+                        b[f] = cells(b[f], swaps)
     if isinstance(data.get("zh"), dict):
         for k, v in data["zh"].items():
             en_text = str((en_of or {}).get(k) or "")

@@ -190,3 +190,73 @@ test("references without a heading still get a jump destination", () => {
   assert.match(html, /id="b-__references"/);
   assert.match(html, /id="ref-7"/);
 });
+
+test("translated table renders bilingual views cleanly and untranslated button only shows in server mode", () => {
+  const translated = {
+    id: "t-bi",
+    type: "table",
+    page: 1,
+    caption_en: "Table 2.",
+    caption_zh: "表 2。",
+    head: [["Method", "Score"]],
+    head_zh: [["方法", "得分"]],
+    rows: [["Baseline", "80.0"]],
+    rows_zh: [["基线", "80.0"]],
+  };
+  const biHtml = render([translated], { mode: "server" });
+  assert.match(biHtml, /class="table-bilingual"/);
+  assert.match(biHtml, /class="tbl-wrap zh paired-translation"/);
+  assert.match(biHtml, /class="tbl-wrap en" lang="en"/);
+  assert.match(biHtml, />方法<\/th>/);
+  assert.match(biHtml, />Method<\/th>/);
+  assert.doesNotMatch(biHtml, /data-t="translate-table"/);
+
+  const untranslated = {
+    id: "t-en",
+    type: "table",
+    page: 1,
+    head: [["Method", "Score"]],
+    rows: [["Baseline", "80.0"]],
+  };
+  const serverHtml = render([untranslated], { mode: "server" });
+  // Default test stub has canAsk: () => false; offline mode also hides translate-table.
+  assert.doesNotMatch(serverHtml, /data-t="translate-table"/);
+
+  // Check with canAsk: () => true via direct vm execution.
+  for (const [mode, blocks, wantBtn] of [
+    ["server", [untranslated], true],
+    ["file", [untranslated], false],
+    ["server", [{ id: "t-num", type: "table", page: 1, head: [["1", "2"]], rows: [["3", "$x_1$"]] }], false],
+  ]) {
+    const paperEl = { innerHTML: "" };
+    const PR = {
+      t: (s) => s,
+      titleOf: (m) => m.title_en || "",
+      state: { paper: { meta: { title_en: "T", pages: [{ n: 1 }] }, translation: { done_pages: [1] }, blocks }, reader: { edits: {} }, discussion: { entries: [] }, layout: {}, item: {}, job: {} },
+      $: (sel) => sel === "#paper" ? paperEl : null,
+      $$: () => [],
+      esc: (s) => String(s ?? ""),
+      md: (s) => String(s ?? ""),
+      plain: (s) => String(s ?? ""),
+      imageUrl: (rel) => rel,
+      canAsk: () => true,
+      store: { mode },
+      usageShort: () => "",
+      emit() {},
+      on() {},
+      fitWide() {},
+      updatePaperHtml: (el, h) => { el.innerHTML = h; },
+      pageCapHtml: () => "",
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../../easyread/web/js/common/markup.js"), "utf8"), { window: { PR }, URL });
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../../easyread/web/js/reader/render.js"), "utf8"), {
+      window: { PR },
+      document: { documentElement: { dataset: {} }, body: { classList: { toggle() {} } }, getElementById: () => null, createElement: () => ({ innerHTML: "", firstChild: null, classList: { contains: () => false, add() {} }, querySelector: () => null }) },
+      console,
+    });
+    PR.renderPaper();
+    assert.equal(paperEl.innerHTML.includes('data-t="translate-table"'), wantBtn);
+    assert.equal(PR.tableParts(translated, "en").head[0][0], "Method");
+    assert.equal(PR.tableParts(translated, "zh").head[0][0], "方法");
+  }
+});

@@ -131,6 +131,9 @@ table.tbl th, table.tbl td { padding: .45em .95em; vertical-align: top; white-sp
 table.tbl td:first-child, table.tbl th:first-child { padding-left: .3em; }
 table.tbl td:last-child, table.tbl th:last-child { padding-right: .3em; }
 table.tbl td .sub { color: var(--ink-3); }
+.table-actions { text-align: center; margin: .6em 0 0; }
+.table-bilingual > .tbl-wrap.en { margin: .75em 0 0; padding-left: 0; border-left: 0; font-size: 1em; color: var(--ink); }
+.tbl-wrap.en table.tbl th { font-family: var(--reader-en); }
 .caption { margin: .9em auto 0; max-width: 40em; font-size: .86em; line-height: 1.75; color: var(--ink-2); }
 .caption .zh { display: table; margin: 0 auto; }
 .caption .en { width: fit-content; margin-left: auto; margin-right: auto; }
@@ -312,9 +315,10 @@ textarea.editor { display: block; width: 100%; resize: none; overflow: hidden; b
 .footnote-label { position: absolute; left: .3em; }
 .footnote-ref { text-decoration: none; cursor: pointer; }
 .ref-tools { display: flex; flex-wrap: wrap; gap: .3em 1em; margin-top: .3em; font: 12px/1.5 var(--ui); }
-.ref-tools a, .ref-tools summary { color: var(--accent); cursor: pointer; text-decoration: none; }
-.ref-tools a:hover { text-decoration: underline; }
-.ref-tools details a { display: block; margin: .3em 0; color: var(--ink-2); }
+.ref-tools a { color: var(--accent); text-decoration: none; }
+.ref-tools a:hover, .ref-back:hover { text-decoration: underline; }
+.ref-back { font: inherit; color: var(--ink-3); background: none; border: 0; padding: 0; cursor: pointer; }
+.ref-back:hover, .ref-back:focus-visible { color: var(--accent); }
 
 #paper mark.manual-eq { cursor: pointer; color: var(--accent); background: transparent; text-decoration: underline dotted; }
 .equation-picker { max-width: min(34rem, 90vw); color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 16px; }

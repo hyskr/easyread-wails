@@ -18,6 +18,21 @@ def _is_matrix(value) -> bool:
     return isinstance(value, list) and all(isinstance(row, list) for row in value)
 
 
+def _same_matrix_shape(a, b) -> bool:
+    return _is_matrix(a) and _is_matrix(b) and len(a) == len(b) and all(len(r1) == len(r2) for r1, r2 in zip(a, b))
+
+
+def _normalize_table_fields(block: dict, en_only: bool = False) -> None:
+    if block.get("type") != "table":
+        return
+    for orig, zh in (("head", "head_zh"), ("rows", "rows_zh")):
+        if en_only:
+            block.pop(zh, None)
+        elif zh in block and block[zh] is not None:
+            if not block.get(orig) or not _same_matrix_shape(block.get(orig), block[zh]):
+                block.pop(zh, None)
+
+
 def block_shape_problem(block: dict) -> str | None:
     """Return a user-facing problem for block shapes that renderers cannot safely consume."""
     if not isinstance(block, dict):
@@ -25,10 +40,15 @@ def block_shape_problem(block: dict) -> str | None:
     bid = block.get("id")
     if block.get("type") != "table":
         return None
-    for field in ("head", "rows"):
-        value = block.get(field, [])
+    for field in ("head", "rows", "head_zh", "rows_zh"):
+        value = block.get(field)
+        if value is None:
+            continue
         if not _is_matrix(value):
             return tr("{id}：table.{field} 必须是二维数组", id=bid, field=field)
+    for orig, zh in (("head", "head_zh"), ("rows", "rows_zh")):
+        if block.get(zh) is not None and block.get(orig) and not _same_matrix_shape(block[orig], block[zh]):
+            return f"{bid}：table.{zh} 行列数必须与 table.{orig} 一致"  # i18n-ok 交给模型修正的问题清单
     return None
 
 
@@ -62,6 +82,7 @@ def merge_blocks(ws: Workspace, data: dict, done=None, replace_pages=None, en_on
         problem = block_shape_problem(b)
         if problem:
             raise ValueError(problem)
+        _normalize_table_fields(b, en_only=en_only)
 
     def apply(paper):
         blocks = paper.setdefault("blocks", [])
@@ -134,6 +155,7 @@ def fill_zh(ws: Workspace, data: dict, pages: list[int], keys: set[str], sents: 
 
     def apply(paper):
         by_id = {b.get("id"): b for b in paper.get("blocks", [])}
+        filled = set()
         for key, zh in got.items():
             bid, _, field = key.partition("#")
             b = by_id.get(bid)
@@ -141,25 +163,31 @@ def fill_zh(ws: Workspace, data: dict, pages: list[int], keys: set[str], sents: 
                 continue
             if field == "caption":
                 b["caption_zh"] = str(zh)
+                filled.add(key)
             elif field == "image":
                 b["image_zh"] = str(zh)
-            elif field == "head":
+                filled.add(key)
+            elif field in ("head", "rows"):
+                zh_field = f"{field}_zh"
                 if not _is_matrix(zh):
-                    raise ValueError(tr("{id}：译文 table.head 必须是二维数组", id=bid))
-                if len(zh) == len(b.get("head", [])):
-                    b["head"] = zh
+                    raise ValueError(tr("{id}：table.{field} 必须是二维数组", id=bid, field=zh_field))
+                if _same_matrix_shape(zh, b.get(field, [])):
+                    b[zh_field] = zh
+                    filled.add(key)
             elif field.isdigit() and int(field) < len(b.get("items", [])):
                 b["items"][int(field)]["zh"] = str(zh)
                 _set_sents(b["items"][int(field)], (sents or {}).get(key))
+                filled.add(key)
             else:
                 b["zh"] = str(zh)
                 _set_sents(b, (sents or {}).get(key))
+                filled.add(key)
         meta = paper.setdefault("meta", {})
         for k in ("title_zh", "short_zh"):
             if (data.get("meta") or {}).get(k):
                 meta[k] = data["meta"][k]
         merge_glossary(paper, data.get("glossary"))
-        missing = [k for k in keys if k not in got and not k.endswith("#head")]  # 表头没译不算漏
+        missing = [k for k in keys if k not in filled]
         left = {by_id[k.partition("#")[0]].get("page") for k in missing if k.partition("#")[0] in by_id}
         translation = paper.setdefault("translation", {})
         completed = set(pages) - left
@@ -223,15 +251,28 @@ def _set_sents(obj: dict, sents) -> None:
         obj.pop("sents", None)  # 译文换了、没有新的对齐：旧的作废，页面按整段对应
 
 
-def set_block_text(ws: Workspace, key: str, zh: str, sents=None) -> None:
-    """重译一段后写回译者稿。key 同页面：块 id、id#caption、id#image、id#序号。sents：新译文的句子对齐。"""
+def set_block_text(ws: Workspace, key: str, zh, sents=None) -> None:
+    """重译一段后写回译者稿。key 同页面：块 id、id#caption、id#image、id#序号、id#head、id#rows、id#table。sents：新译文的句子对齐。"""
     bid, _, field = key.partition("#")
 
     def apply(paper):
         for b in paper.get("blocks", []):
             if b.get("id") != bid:
                 continue
-            if field == "caption":
+            if field == "table" and isinstance(zh, dict):
+                if "caption" in zh and b.get("caption_en"):
+                    b["caption_zh"] = str(zh["caption"])
+                for f in ("head", "rows"):
+                    if f in zh and b.get(f) and _same_matrix_shape(zh[f], b.get(f)):
+                        b[f"{f}_zh"] = zh[f]
+            elif field in ("head", "rows"):
+                zh_field = f"{field}_zh"
+                if not _is_matrix(zh):
+                    raise ValueError(tr("{id}：table.{field} 必须是二维数组", id=bid, field=zh_field))
+                if not _same_matrix_shape(zh, b.get(field, [])):
+                    raise ValueError(tr("{id}：table.{field} 必须是二维数组", id=bid, field=zh_field))
+                b[zh_field] = zh
+            elif field == "caption":
                 b["caption_zh"] = zh
             elif field == "image":
                 b["image_zh"] = zh

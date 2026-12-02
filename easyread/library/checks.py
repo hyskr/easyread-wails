@@ -48,7 +48,7 @@ def texts(block: dict):
                 yield it.get("en", "")
             else:
                 yield str(it)
-    for field in ("head", "rows"):
+    for field in ("head", "rows", "head_zh", "rows_zh"):
         matrix = block.get(field, [])
         if not isinstance(matrix, list):
             continue

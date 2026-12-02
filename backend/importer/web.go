@@ -66,23 +66,86 @@ func resolve(base, ref string) string {
 	return b.ResolveReference(u).String()
 }
 
+var hfSpacePathRE = regexp.MustCompile(`^/spaces/([\w-]+)/([\w-]+)/?$`)
+
+func staticSpacePage(source, pageURL string) string {
+	u, err := url.Parse(pageURL)
+	if err != nil || u.Scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "huggingface.co" && host != "www.huggingface.co" {
+		return ""
+	}
+	match := hfSpacePathRE.FindStringSubmatch(u.Path)
+	if match == nil {
+		return ""
+	}
+	expectedHost := strings.ReplaceAll(strings.ToLower(match[1]+"-"+match[2]), "_", "-") + ".static.hf.space"
+	doc, err := html.Parse(strings.NewReader(source))
+	if err != nil {
+		return ""
+	}
+	target := ""
+	walk(doc, func(n *html.Node) {
+		if target != "" || n.Type != html.ElementNode || n.Data != "iframe" {
+			return
+		}
+		src := attr(n, "src")
+		if src == "" {
+			return
+		}
+		resolved := resolve(pageURL, src)
+		addr, err := url.Parse(resolved)
+		if err == nil && addr.Scheme == "https" && strings.ToLower(addr.Hostname()) == expectedHost {
+			target = resolved
+		}
+	})
+	return target
+}
+
 // FetchWeb freezes scripts and executable navigation before exposing a same-origin snapshot.
 func FetchWeb(ctx context.Context, address string) (string, M, []any, error) {
-	data, final, err := get(ctx, address, 8<<20)
+	data, sourceURL, err := get(ctx, address, 8<<20)
 	if err != nil {
 		return "", nil, nil, err
 	}
 	if !strings.Contains(strings.ToLower(string(data[:min(512, len(data))])), "<") {
 		return "", nil, nil, fmt.Errorf("这个链接不是 HTML 网页")
 	}
-	snapshot, meta, blocks, err := freezeWeb(ctx, string(data), final)
+	finalURL := sourceURL
+	frame := staticSpacePage(string(data), sourceURL)
+	if frame != "" {
+		frameData, frameFinal, err := get(ctx, frame, 8<<20)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if !strings.Contains(strings.ToLower(string(frameData[:min(512, len(frameData))])), "<") {
+			return "", nil, nil, fmt.Errorf("这个链接不是 HTML 网页")
+		}
+		data = frameData
+		finalURL = frameFinal
+	}
+	applySource := func(meta M) {
+		if frame != "" && meta != nil {
+			meta["url"] = sourceURL
+			meta["source"] = sourceURL
+			if u, err := url.Parse(sourceURL); err == nil && u.Hostname() != "" {
+				meta["venue"] = u.Hostname()
+			}
+		}
+	}
+	snapshot, meta, blocks, err := freezeWeb(ctx, string(data), finalURL)
 	if err != nil && strings.Contains(strings.ToLower(string(data)), "<script") {
-		rendered, renderErr := renderWeb(ctx, final)
+		rendered, renderErr := renderWeb(ctx, finalURL)
 		if renderErr != nil {
 			return "", nil, nil, renderErr
 		}
-		return freezeWeb(ctx, rendered, final)
+		snapshot, meta, blocks, err = freezeWeb(ctx, rendered, finalURL)
+		applySource(meta)
+		return snapshot, meta, blocks, err
 	}
+	applySource(meta)
 	return snapshot, meta, blocks, err
 }
 func freezeWeb(ctx context.Context, source, base string) (string, M, []any, error) {
@@ -265,7 +328,7 @@ func freezeWeb(ctx context.Context, source, base string) (string, M, []any, erro
 		if !skip && n.Type == html.TextNode && strings.TrimSpace(n.Data) != "" {
 			parent := n.Parent
 			for p := n.Parent; p != nil && p != scope.Parent; p = p.Parent {
-				if strings.Contains("|p|h1|h2|h3|h4|h5|h6|li|figcaption|td|th|blockquote|", "|"+p.Data+"|") {
+				if strings.Contains("|p|h1|h2|h3|h4|h5|h6|li|figcaption|caption|td|th|blockquote|", "|"+p.Data+"|") {
 					parent = p
 					break
 				}

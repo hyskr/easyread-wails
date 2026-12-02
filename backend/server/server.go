@@ -43,6 +43,7 @@ var Version = "1.4.6"
 
 type App struct {
 	passageIndex   chat.PassageIndex
+	similar        *similarTasks
 	watch          folderWatch
 	Config         *config.Manager
 	Library        *store.Library
@@ -89,6 +90,7 @@ func New(home string, assets fs.FS) (*App, error) {
 	a.Jobs = jobs.New(lib, cfg)
 	a.Bulk = importer.New(lib, cfg)
 	a.Bulk.OnImported = func(ws *store.Workspace) error { _, err := a.Jobs.Prepare(ws); return err }
+	a.similar = newSimilarTasks(lib, cfg)
 	if err := a.startFolderWatch(); err != nil {
 		a.Close()
 		return nil, err
@@ -103,6 +105,7 @@ func (a *App) Close() {
 		a.stopBackground()
 	}
 	a.prepareWG.Wait()
+	a.similar.Close()
 	a.PDFClose()
 	a.Bulk.Close()
 	a.Jobs.Close()
@@ -115,7 +118,7 @@ func (a *App) Busy() bool {
 	a.mu.Lock()
 	active := a.active > 0 || len(a.preparing) > 0
 	a.mu.Unlock()
-	return active || a.Jobs.Busy() || a.Bulk.Busy() || a.PDFBusy()
+	return active || a.Jobs.Busy() || a.Bulk.Busy() || a.PDFBusy() || a.similar.Busy()
 }
 func object(v any) Object {
 	x, _ := v.(map[string]any)
@@ -278,7 +281,7 @@ func (a *App) get(w http.ResponseWriter, r *http.Request) error {
 			return e
 		}
 		trash, _ := store.TrashItems(a.Library.Root)
-		response(w, 200, Object{"items": items, "token": a.Token, "jobs": a.Jobs.Status(""), "library_status": a.Status(), "other_device": nil, "engine": cfg["engine"], "engine_label": engines.EngineLabel(cfg), "first_run": a.Config.FirstRun(), "version": Version, "trash": len(trash)})
+		response(w, 200, Object{"items": items, "projects": a.watch.projects(), "token": a.Token, "jobs": a.Jobs.Status(""), "library_status": a.Status(), "other_device": nil, "engine": cfg["engine"], "engine_label": engines.EngineLabel(cfg), "first_run": a.Config.FirstRun(), "version": Version, "trash": len(trash)})
 		return nil
 	case "/api/fonts":
 		names, err := localFonts(r.Context(), q.Get("fresh") == "1")
@@ -305,7 +308,20 @@ func (a *App) get(w http.ResponseWriter, r *http.Request) error {
 		if e != nil {
 			return e
 		}
-		response(w, 200, Object{"found": engines.DetectMap(cfg), "ready": engines.Ready(cfg), "engine": cfg["engine"], "models": engines.CLIModels(cfg)})
+		fresh := q.Get("fresh") == "1"
+		catalog := q.Get("catalog") == "1"
+		found := engines.DetectMapCached(cfg, fresh)
+		var codexOptions Object
+		if fresh || catalog {
+			codexOptions = object(cfg["codex"])
+		}
+		response(w, 200, Object{
+			"found":   found,
+			"sources": engines.CLISources(found),
+			"ready":   engines.Ready(cfg),
+			"engine":  cfg["engine"],
+			"models":  engines.CLIModelsWithOptions(cfg, codexOptions, fresh),
+		})
 		return nil
 	case "/api/chat/models":
 		cfg, e := a.Config.Load()
@@ -325,6 +341,9 @@ func (a *App) get(w http.ResponseWriter, r *http.Request) error {
 			response(w, 200, Object{"items": v})
 		}
 		return e
+	case "/api/library/similar":
+		response(w, 200, Object{"tasks": a.similar.Listing()})
+		return nil
 	case "/api/library/location":
 		v, e := a.location()
 		if e == nil {
@@ -442,6 +461,13 @@ func (a *App) get(w http.ResponseWriter, r *http.Request) error {
 			v["limits"] = nil
 			response(w, 200, v)
 			return nil
+		case "answer-templates":
+			paper, e := ws.Load("paper")
+			if e != nil {
+				return e
+			}
+			response(w, 200, chat.BuiltinPrompts(object(paper["meta"])))
+			return nil
 		case "log":
 			response(w, 200, Object{"text": tail(filepath.Join(ws.Root, "job.log"), 300)})
 			return nil
@@ -547,6 +573,7 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 	var v any
 	switch p {
 	case "/api/config":
+		delete(b, "answer_prompts")
 		delete(b, "library_dir")
 		delete(b, "translation_extra")
 		if e = validateConfig(b); e != nil {
@@ -580,6 +607,8 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 		} else {
 			v = Object{"ok": true, "models": models}
 		}
+	case "/api/chat/templates":
+		v, e = chat.SaveAnswerTemplate(a.Config, b)
 	case "/api/chat/models":
 		patch := Object{"chat": Object{}}
 		for _, k := range []string{"models", "default"} {
@@ -609,6 +638,14 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		v, e = a.passageIndex.SearchLibrary(r.Context(), a.Library, cfg, b)
+	case "/api/library/similar":
+		v, e = a.similar.Start(b)
+	case "/api/library/similar/delete":
+		v, e = a.similar.Delete(b)
+	case "/api/library/similar/file":
+		v, e = a.similar.File(b)
+	case "/api/library/similar/recommend":
+		v, e = a.similar.Recommend(r.Context(), b)
 	case "/api/import-url", "/api/import-arxiv":
 		kind := text(b["kind"])
 		if kind != "" && kind != "auto" && kind != "web" && kind != "pdf" {
@@ -684,6 +721,14 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 	case "/api/migrate/watch":
 		e = a.configureWatch(b)
 		v = Object{"ok": e == nil}
+	case "/api/library/project-folder":
+		enabled, ok := b["enabled"].(bool)
+		if !ok {
+			return fmt.Errorf("请选择是否启用项目文件夹")
+		}
+		id, err := a.configureProjectFolder(text(b["path"]), enabled)
+		e = err
+		v = Object{"id": id}
 	case "/api/migrate/start":
 		v, e = a.Bulk.Start(b)
 	case "/api/migrate/stop":

@@ -9,10 +9,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 type Object = map[string]any
-type Manager struct{ Home string }
+type Manager struct {
+	Home string
+	mu   sync.Mutex
+}
 
 func New(home string) (*Manager, error) {
 	if home == "" {
@@ -48,7 +52,7 @@ func expand(p string) string {
 	return p
 }
 func Defaults(home string) Object {
-	d := Object{"library_dir": filepath.Join(home, "library"), "port": 8765, "engine": "claude", "auto_translate": true, "target": "zh", "translation_instructions": "", "translation_prompt": nil, "translate_figure_text": true, "check_updates": true, "batch_pages": 2, "paper_concurrency": 1, "page_cap": 60, "concurrency": 0, "concurrency_v": 2, "figure_images": Object{"enabled": false, "provider": "codex", "base_url": "", "api_key": "", "model": "", "timeout": 600}, "openai": Object{"preset": "", "base_url": "", "api": "chat", "api_key": "", "model": "", "vision": false, "timeout": 600}, "chat": Object{"models": []any{Object{"id": "opus", "name": "Claude Opus", "engine": "claude", "model": "opus"}, Object{"id": "sonnet", "name": "Claude Sonnet", "engine": "claude", "model": "sonnet"}, Object{"id": "gpt", "name": "GPT", "engine": "codex", "model": ""}}, "default": "opus"}}
+	d := Object{"library_dir": filepath.Join(home, "library"), "port": 8765, "engine": "claude", "auto_translate": true, "target": "zh", "translation_instructions": "", "translation_prompt": nil, "translate_figure_text": true, "check_updates": true, "batch_pages": 2, "paper_concurrency": 1, "page_cap": 60, "concurrency": 0, "concurrency_v": 2, "answer_prompts": Object{"templates": []any{}, "default": "standard"}, "figure_images": Object{"enabled": false, "provider": "codex", "base_url": "", "api_key": "", "model": "", "timeout": 600}, "openai": Object{"preset": "", "base_url": "", "api": "chat", "api_key": "", "model": "", "vision": false, "timeout": 600}, "chat": Object{"models": []any{Object{"id": "opus", "name": "Claude Opus", "engine": "claude", "model": "opus"}, Object{"id": "sonnet", "name": "Claude Sonnet", "engine": "claude", "model": "sonnet"}, Object{"id": "gpt", "name": "GPT", "engine": "codex", "model": ""}}, "default": "opus"}}
 	if target := os.Getenv("EASYREAD_TARGET"); target != "" {
 		d["target"] = target
 	}
@@ -199,6 +203,8 @@ func WithKey(current, patch Object) Object {
 	return out
 }
 func (m *Manager) Save(patch Object) (Object, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	unlock, e := store.Lock(m.Home)
 	if e != nil {
 		return nil, e
@@ -225,6 +231,29 @@ func (m *Manager) Save(patch Object) (Object, error) {
 		cfg["library_dir"] = p
 	}
 	return cfg, nil
+}
+func (m *Manager) UpdateAnswerPrompts(fn func(current Object) (Object, error)) (Object, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	unlock, e := store.Lock(m.Home)
+	if e != nil {
+		return nil, e
+	}
+	defer unlock()
+	saved, e := m.saved()
+	if e != nil {
+		return nil, e
+	}
+	current := Merge(Defaults(m.Home), saved)
+	next, e := fn(object(current["answer_prompts"]))
+	if e != nil {
+		return nil, e
+	}
+	cfg := Merge(current, Object{"answer_prompts": next})
+	if e = store.WriteJSON(filepath.Join(m.Home, "config.json"), cfg); e != nil {
+		return nil, e
+	}
+	return next, nil
 }
 func Public(cfg Object) Object {
 	out := clone(cfg)

@@ -92,6 +92,18 @@
       const i = findQuote(fullText(math), n.quote, n.prefix, n.suffix, n.start);
       return i >= 0 ? { el: math, i } : null;
     }
+    const host = document.getElementById("b-" + n.anchor);
+    if (host && (!n.key || n.key === n.anchor)) {
+      const selectors = n.side === "en" ? [".tbl-wrap.en", ".tbl-wrap:not(.en)"] : [".tbl-wrap.zh", ".tbl-wrap:not(.en)", ".tbl-wrap.en"];
+      const seenEls = new Set();
+      for (const sel of selectors) {
+        const el = host.querySelector(sel);
+        if (!el || seenEls.has(el)) continue;
+        seenEls.add(el);
+        const i = findQuote(fullText(el), n.quote, n.prefix, n.suffix, n.start);
+        if (i >= 0) return { el, i };
+      }
+    }
     const zh = zhFor(n);
     const first = PR.noteEl(zh, n.side), second = PR.noteEl(zh, n.side === "en" ? "zh" : "en");
     for (const el of [first, second]) {

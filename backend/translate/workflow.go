@@ -289,12 +289,13 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 				todo := append([]int{}, batch...)
 				var err error
 				stageSingle := false
+				correction := ""
 				for attempt := 0; attempt < 2; attempt++ {
 					if ctx.Err() != nil {
 						return
 					}
-					options := Object{"skip_head": skip, "front": batchIndex == 0 && batch[0] > 1, "wait": wait, "next_owner": owner}
-					if attempt > 0 {
+					options := Object{"skip_head": skip, "front": batchIndex == 0 && batch[0] > 1, "wait": wait, "next_owner": owner, "correction": correction}
+					if attempt > 0 && correction == "" {
 						options["skip_head"] = false
 					}
 					usage := func(u Object) {
@@ -326,6 +327,12 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 							continue
 						}
 						break
+					}
+					var boundary *BoundaryMismatch
+					if errors.As(err, &boundary) {
+						correction = boundary.Correction
+						Journal(ws, fmt.Sprintf("Pages %v attempt %d: %v", todo, attempt+1, err))
+						continue
 					}
 					var missing *MissingPages
 					if errors.As(err, &missing) {
@@ -479,6 +486,9 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 			raw, _ := json.Marshal(prev)
 			prompt += "\nPrevious adjacent paragraph already saved (context only, never repeat it):\n" + string(raw)
 		}
+		if correction := Str(options["correction"]); correction != "" {
+			prompt += "\nWhen retrying this batch, follow these page-verified sentence ownership instructions with higher priority than the general page-opening rule above:\n" + correction
+		}
 	}
 	raw, u, e := Run(ctx, cfg, prompt, ws.Root, images)
 	if u != nil {
@@ -555,6 +565,15 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 		}
 		return &emptyBatch{pages}
 	}
+	if e = checkPageBoundary(ws, paper, pages, List(data["blocks"])); e != nil {
+		return e
+	}
+	if gap := missingContinuation(ws, paper, pages, List(data["blocks"])); gap > 0 {
+		return fmt.Errorf("model omitted cross-page continuation before heading on page %d", gap)
+	}
+	if misplaced := displacedHeading(ws, pages, List(data["blocks"])); misplaced > 0 {
+		return fmt.Errorf("model displaced heading/body structure on page %d", misplaced)
+	}
 	missing := Missing(ws, pages, data)
 	keep := []int{}
 	for _, n := range pages {
@@ -587,6 +606,11 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 			}
 		}
 	}
+	if !read && len(keep) > 0 {
+		if e = translateTableFields(ctx, ws, cfg, paper, data, keep, usage); e != nil {
+			return e
+		}
+	}
 	UnifyTerms(paper, data)
 	if e = Merge(ws, data, baseline, keep, read); e != nil {
 		return e
@@ -596,6 +620,74 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 	}
 	if len(missing) > 0 {
 		return &MissingPages{missing}
+	}
+	return nil
+}
+
+// translateTableFields backfills missing or shape-mismatched head_zh/rows_zh cells on newly translated pages.
+func translateTableFields(ctx context.Context, ws *store.Workspace, cfg, paper, data Object, keep []int, usage func(Object)) error {
+	todo := Object{}
+	byID := map[string]Object{}
+	for _, x := range List(data["blocks"]) {
+		b := Obj(x)
+		if Str(b["type"]) != "table" || !contains(keep, Num(b["page"])) {
+			continue
+		}
+		id := Str(b["id"])
+		if id == "" {
+			continue
+		}
+		if len(List(b["head"])) > 0 && !sameMatrixShape(b["head"], b["head_zh"]) && hasTranslatableTableCells(b["head"]) {
+			todo[id+"#head"] = b["head"]
+			byID[id] = b
+		}
+		if len(List(b["rows"])) > 0 && !sameMatrixShape(b["rows"], b["rows_zh"]) && hasTranslatableTableCells(b["rows"]) {
+			todo[id+"#rows"] = b["rows"]
+			byID[id] = b
+		}
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	prompt, _ := Prompt(ws, cfg, paper, keep, false, todo)
+	raw, u, e := Run(ctx, cfg, prompt, ws.Root, nil)
+	if u != nil {
+		usage(u)
+	}
+	if e != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		Journal(ws, "Table translation fallback skipped: "+e.Error())
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	parsed, e := ParseJSON(raw)
+	if e != nil {
+		Journal(ws, "Table translation fallback returned invalid JSON: "+e.Error())
+		return nil
+	}
+	UnifyTermsWithSources(paper, parsed, todo)
+	got := Obj(parsed["zh"])
+	for key, val := range got {
+		parts := strings.SplitN(key, "#", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		b := byID[parts[0]]
+		if b == nil {
+			continue
+		}
+		origField := parts[1]
+		if origField != "head" && origField != "rows" {
+			continue
+		}
+		if !sameMatrixShape(b[origField], val) {
+			continue
+		}
+		b[origField+"_zh"] = cleanMatrixMarkers(val)
 	}
 	return nil
 }

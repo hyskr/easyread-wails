@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from . import langs
 from .prompts import MATH_RULES, TABLE_NOTES, _context, _page_texts, peek_note, rules
@@ -58,8 +59,30 @@ def structure(ws: Workspace, pages: list[int], engine: str, next_head: str, skip
             f"{_context(ws, pages, skip_head=skip_head)}\n\n{RULES_EN}\n\n{SCHEMA_EN}\n\n" + _page_texts(ws, pages) + look)
 
 
+_TABLE_NON_PROSE = re.compile(r"``[^`]*``|`[^`\n]*`|\$\$.*?\$\$|\$[^$\n]+\$|\b\d+(?:\.\d+)?[eE][+-]?\d+\b", re.S)
+
+
+def _is_matrix(value) -> bool:
+    return isinstance(value, list) and all(isinstance(row, list) for row in value)
+
+
+def _same_matrix_shape(a, b) -> bool:
+    return _is_matrix(a) and _is_matrix(b) and len(a) == len(b) and all(len(r1) == len(r2) for r1, r2 in zip(a, b))
+
+
+def _has_translatable_cells(value) -> bool:
+    if not _is_matrix(value):
+        return False
+    for row in value:
+        for cell in row:
+            cleaned = _TABLE_NON_PROSE.sub(" ", str(cell))
+            if any(ch.isalpha() for ch in cleaned):
+                return True
+    return False
+
+
 def todo(blocks: list[dict]) -> dict[str, object]:
-    """这些块里还没有中文的地方：{键: 英文}。键同页面：块 id、id#caption、id#image（图内文字）、id#序号、id#head（表头）。"""
+    """这些块里还没有译文的地方：{键: 原文}。键同页面：块 id、id#caption、id#image（图内文字）、id#序号、id#head（表头）、id#rows（表体）。"""
     out: dict[str, object] = {}
     for b in blocks:
         t = b.get("type")
@@ -71,8 +94,11 @@ def todo(blocks: list[dict]) -> dict[str, object]:
                     out[f"{b['id']}#{i}"] = it["en"]
         elif t in ("table", "figure") and b.get("caption_en") and not b.get("caption_zh"):
             out[f"{b['id']}#caption"] = b["caption_en"]
-            if t == "table" and b.get("head"):
+        if t == "table":
+            if b.get("head") and not _same_matrix_shape(b.get("head"), b.get("head_zh")) and _has_translatable_cells(b["head"]):
                 out[f"{b['id']}#head"] = b["head"]
+            if b.get("rows") and not _same_matrix_shape(b.get("rows"), b.get("rows_zh")) and _has_translatable_cells(b["rows"]):
+                out[f"{b['id']}#rows"] = b["rows"]
         if t == "figure" and b.get("image_en") and not b.get("image_zh"):
             out[f"{b['id']}#image"] = b["image_en"]
     return out
@@ -90,7 +116,7 @@ def fill(ws: Workspace, pages: list[int], items: dict[str, object]) -> str:
             + json.dumps(ws.load("paper").get("meta", {}).get("title_en", ""), ensure_ascii=False) + "\n") if first else ""
     return (f"你在把一篇学术论文译成{name}。原文已经整理成块，这次只翻译第 {', '.join(map(str, pages))} 页上下面这些键对应的文字。\n\n"
             f"{_context(ws, pages, new_blocks=False)}\n\n{rules(target)}\n"
-            f"- 表头（键以 #head 结尾）是二维数组：保持行列数不变，把文字译成{name}，数字和符号原样。\n"
+            f"- 表格（键以 #head 或 #rows 结尾）是二维数组：保持行列数不变，把自然语言单元格译成{name}，数字、单位和行内公式保持原样。\n"
             + (f"- 英文里的 ‖ 是句子分界：译文在对应的句子交界处也插 ‖，个数和这条英文的一样。两句英文在{name}里要合成一句时，也在合并后最接近的位置插上。\n"
                if any(isinstance(v, str) and "‖" in v for v in items.values()) else "") + "\n"
             "只输出紧凑 JSON，不加缩进。没有新术语或核对项时省略对应的可选数组。\n{\n" + meta +

@@ -60,6 +60,69 @@ func Detect(cfg Object) []Object {
 	}
 	return append(out, Object{"id": "ollama", "engine": "ollama", "running": running, "found": running, "models": models})
 }
+
+var installGuides = map[string]string{
+	"qoder":     "https://docs.qoder.cn/cli/installation",
+	"opencode":  "https://opencode.ai/docs/",
+	"zcode":     "https://github.com/zai-org/ZCode/tree/main/apps/zcode-cli/docs/usage",
+	"grok":      "https://x.ai/cli",
+	"agy":       "https://antigravity.google/docs/cli",
+	"cursor":    "https://cursor.com/docs/cli/installation",
+	"codebuddy": "https://www.codebuddy.cn/docs/cli/headless",
+	"claude":    "https://code.claude.com/docs/en/setup",
+	"codex":     "https://developers.openai.com/codex/cli/",
+}
+
+func CLISources(found Object) []Object {
+	out := make([]Object, 0, len(CLIEngines))
+	for _, engine := range CLIEngines {
+		out = append(out, Object{
+			"id":          engine,
+			"name":        Name(engine),
+			"installed":   truth(obj(found[engine])["found"]),
+			"install_url": installGuides[engine],
+		})
+	}
+	return out
+}
+
+var detectCache = struct {
+	mu   sync.Mutex
+	at   time.Time
+	data Object
+	busy bool
+}{}
+
+func DetectMapCached(cfg Object, fresh bool) Object {
+	detectCache.mu.Lock()
+	cached := detectCache.data
+	stale := time.Since(detectCache.at) > 300*time.Second
+	if cached != nil && !fresh {
+		if stale && !detectCache.busy {
+			detectCache.busy = true
+			snapshot := clone(cfg)
+			go func() {
+				res := DetectMap(snapshot)
+				detectCache.mu.Lock()
+				detectCache.data = res
+				detectCache.at = time.Now()
+				detectCache.busy = false
+				detectCache.mu.Unlock()
+			}()
+		}
+		out := clone(cached)
+		detectCache.mu.Unlock()
+		return out
+	}
+	detectCache.mu.Unlock()
+	res := DetectMap(cfg)
+	detectCache.mu.Lock()
+	detectCache.data = res
+	detectCache.at = time.Now()
+	detectCache.busy = false
+	detectCache.mu.Unlock()
+	return clone(res)
+}
 func Ready(cfg Object) bool {
 	e := str(cfg["engine"])
 	if e == "openai" {
@@ -227,7 +290,7 @@ func ChatModels(cfg Object) Object {
 	if d == "" && len(out) > 0 {
 		d = str(out[0]["id"])
 	}
-	return Object{"models": out, "default": d, "translate": translation, "presets": Presets()}
+	return Object{"models": out, "default": d, "answer_prompts": obj(cfg["answer_prompts"]), "translate": translation, "presets": Presets()}
 }
 func ApplyOptions(cfg Object, options Object) error {
 	if effort, ok := options["reasoning_effort"]; ok {

@@ -26,7 +26,7 @@
     const b = PR.blockById[id];
     if (!b) return [];
     const keys = PR.blockKeys(b);
-    const hasEn = PR.hasZh(b) && (b.en || b.caption_en || b.image_en || b.translated_image?.src || (b.items || []).some((i) => i.en));  // 只读原文、没译的块正文就是英文
+    const hasEn = PR.hasZh(b) && (b.en || b.caption_en || b.image_en || b.translated_image?.src || PR.hasTableZh(b) || (b.items || []).some((i) => i.en));  // 只读原文、没译的块正文就是英文
     const list = [
       { k: "note", label: PR.t("笔记"), icon: "note", fn: () => PR.startNote({ anchor: id }) },
       { k: "question", label: PR.t("提问"), icon: "question", fn: () => PR.startNote({ anchor: id, kind: "question" }) },
@@ -50,7 +50,7 @@
     el.classList.add("current");
     if (opts && opts.scroll) PR.centerOn(el);  // J/K：放到屏幕中间
     if (!opts || opts.bar !== false) showBar();
-    if (PR.syncPage && PR.$(".pv-follow input").checked) PR.syncPage(true);
+    if (PR.syncPage && PR.$(".pv-follow input").checked) PR.syncPage(true, current);
   };
 
   function showBar() {
@@ -81,11 +81,14 @@
   window.addEventListener("scroll", PR.throttle(placeBar, 30), { passive: true });
   window.addEventListener("resize", placeBar);
 
-  function blockMenu(id, where) {
+  function blockMenu(id, where, target) {
     const b = PR.blockById[id];
     const items = actionsFor(id).map((a) => ({ label: a.label, icon: a.icon, kbd: a.kbd, fn: a.fn }));
-    items.push(...PR.media.transferActions(b));
     items.unshift({ label: PR.t("引用到论文笔记"), icon: "note", fn: () => PR.quotePaperBlock(id) });
+    items.push(...PR.mediaExportItems(b, blockHost(id), target));
+    if (b?.type === "table" && PR.store.mode === "server" && PR.canAsk()) {
+      items.push({ label: PR.hasTableZh(b) ? PR.t("重新翻译表格") : PR.t("翻译表格"), icon: "redo", fn: () => (PR.hasTableZh(b) ? retranslate(id) : translateTable(id)) });
+    }
     if (b?.type === "figure" && PR.store.mode === "server") items.push({label: PR.t("重新截取图片"), icon: "edit", fn: () => PR.cropFigure(id)});
     if (b?.type === "figure" && b.src && PR.store.mode === "server" && S.figure_images_enabled) items.push({label: PR.t("重新生成译图"), icon: "redo", fn: () => PR.generateFigureImages([id], true)});
     items.push("-",
@@ -103,6 +106,13 @@
   PR.showBlockMenu = blockMenu;
   function copyBlock(id, lang) {
     const b = PR.blockById[id];
+    if (b?.type === "table") {
+      const { head, rows } = PR.tableParts(b, lang);
+      const tsv = [...head, ...rows].map((row) => row.map((c) => PR.plain(String(c ?? "")).replace(/[\t\r\n]+/g, " ")).join("\t")).join("\n");
+      const cap = lang === "en" ? (b.caption_en || "") : PR.textFor(b.id + "#caption");
+      navigator.clipboard.writeText([cap ? PR.plain(cap) : "", tsv].filter(Boolean).join("\n")).then(() => PR.toast(PR.t("已复制")));
+      return;
+    }
     const t = lang === "en" ? ([b.en, b.caption_en, b.image_en, ...(b.items || []).map((i) => i.en)].filter(Boolean).join("\n")) : PR.blockKeys(b).map(PR.textFor).join("\n");
     navigator.clipboard.writeText(PR.plain(t || (b.tex ? "$$" + b.tex + "$$" : ""))).then(() => PR.toast(PR.t("已复制")));
   }
@@ -123,7 +133,7 @@
     if (!blk || getSelection().toString() || e.target.closest("textarea")) return;
     e.preventDefault();
     PR.setCurrent(blk.dataset.id, { bar: false });
-    blockMenu(blk.dataset.id, { x: e.clientX, y: e.clientY });
+    blockMenu(blk.dataset.id, { x: e.clientX, y: e.clientY }, e.target);
   });
 
   /* 段落里的按钮：页码、角标、过期提示 */
@@ -135,6 +145,7 @@
     const host = t.closest(".blk");
     const id = host && host.dataset.id;
     const b = PR.blockById[id];
+    if (t.dataset.t === "translate-table" && b) translateTable(id);
     if (t.dataset.t === "figure-image" && b) PR.generateFigureImages([id], true);
     if (t.dataset.t === "figure-images") PR.generateFigureImages();
     if (t.dataset.t === "retry-figure-images") PR.generateFigureImages(Object.keys(S.job.image_failed || {}), true);
@@ -165,6 +176,19 @@
     finally { submittingImages = false; }
   };
 
+  async function translateTable(id, hint = "") {
+    const el = blockHost(id);
+    if (!el) return;
+    el.classList.add("busy");
+    try {
+      await PR.ask("retranslate", { key: id + "#table", hint });
+      PR.toast(PR.t("正在翻译表格，译好后会自动更新"));
+    } catch (err) {
+      el.classList.remove("busy");
+      PR.toast(PR.t("没能提交：{msg}", { msg: PR.esc(err.message) }));
+    }
+  }
+
   function retranslate(id) {
     const el = blockHost(id);
     PR.popover(el.querySelector(".zh") || el, '<div class="hd">' + PR.t("让模型重译这段") + '</div>' +
@@ -177,18 +201,26 @@
       const hint = PR.$("#rtHint").value.trim();
       PR.hidePopover();
       if (b.dataset.rt !== "go") return;
+      const blk = PR.blockById[id];
+      const keys = blk?.type === "table" ? [id + "#table"] : PR.blockKeys(blk);
       el.classList.add("busy");
       try {
-        for (const key of PR.blockKeys(PR.blockById[id])) await PR.ask("retranslate", { key, hint });
-        PR.toast(PR.t("正在重译，好了会自动替换（你改过的段落会提示对比）"));
+        for (const key of keys) await PR.ask("retranslate", { key, hint });
+        PR.toast(blk?.type === "table" ? PR.t("正在翻译表格，译好后会自动更新") : PR.t("正在重译，好了会自动替换（你改过的段落会提示对比）"));
       } catch (err) { el.classList.remove("busy"); PR.toast(PR.t("没能提交：{msg}", { msg: PR.esc(err.message) })); }
     };
   }
   PR.on("job-finished", (j) => {
     if (j.kind !== "retranslate") return;
-    const id = (j.key || "").split("#")[0];
+    const key = j.key || "";
+    const id = key.split("#")[0];
     const el = blockHost(id);
     el && el.classList.remove("busy");
+    if (key.endsWith("#table")) {
+      if (j.state === "error") PR.toast(PR.t("表格翻译失败：{msg}", { msg: PR.esc(j.message) }));
+      else { PR.toast(PR.t("表格已翻译")); setTimeout(() => { const n = blockHost(id); n && n.classList.add("flash"); }, 300); }
+      return;
+    }
     if (j.state === "error") PR.toast(PR.t("重译失败：{msg}", { msg: PR.esc(j.message) }));
     else { PR.toast(PR.t("这段已重译")); setTimeout(() => { const n = blockHost(id); n && n.classList.add("flash"); }, 300); }
   });

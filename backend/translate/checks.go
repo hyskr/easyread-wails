@@ -78,24 +78,25 @@ func Problems(data Object) []string {
 			texts = append(texts, Str(it["en"]), Str(it["zh"]))
 		}
 		if t == "table" {
-			for _, f := range []string{"head", "rows"} {
+			for _, f := range []string{"head", "rows", "head_zh", "rows_zh"} {
 				if b[f] == nil {
 					continue
 				}
-				rows, ok := b[f].([]any)
+				rows, ok := matrixRows(b[f])
 				if !ok {
 					out = append(out, id+": table."+f+" must be a matrix")
 					continue
 				}
-				for _, row := range rows {
-					cells, ok := row.([]any)
-					if !ok {
-						out = append(out, id+": table."+f+" must be a matrix")
-						continue
-					}
+				for _, cells := range rows {
 					for _, cell := range cells {
 						texts = append(texts, fmt.Sprint(cell))
 					}
+				}
+			}
+			for _, pair := range [][2]string{{"head", "head_zh"}, {"rows", "rows_zh"}} {
+				orig, zh := pair[0], pair[1]
+				if b[zh] != nil && isMatrix(b[orig]) && isMatrix(b[zh]) && !sameMatrixShape(b[orig], b[zh]) {
+					out = append(out, fmt.Sprintf("%s: table.%s shape must match table.%s", id, zh, orig))
 				}
 			}
 		}
@@ -109,18 +110,17 @@ func Problems(data Object) []string {
 		}
 	}
 	for key, value := range Obj(data["zh"]) {
-		if strings.HasSuffix(key, "#head") {
-			rows, ok := value.([]any)
+		if strings.HasSuffix(key, "#head") || strings.HasSuffix(key, "#rows") {
+			rows, ok := matrixRows(value)
 			if !ok {
-				out = append(out, key+": table head must be a matrix")
+				kind := "head"
+				if strings.HasSuffix(key, "#rows") {
+					kind = "rows"
+				}
+				out = append(out, fmt.Sprintf("%s: table %s must be a matrix", key, kind))
 				continue
 			}
-			for _, row := range rows {
-				cells, ok := row.([]any)
-				if !ok {
-					out = append(out, key+": table head must be a matrix")
-					continue
-				}
+			for _, cells := range rows {
 				for _, v := range cells {
 					for _, p := range textProblems(fmt.Sprint(v)) {
 						out = append(out, key+": "+p)

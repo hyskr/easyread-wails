@@ -14,6 +14,39 @@ import (
 
 var citationDOI = regexp.MustCompile(`(?i)\b10\.\d{4,9}/[^\s"<>\[\]]+`)
 var citationArxiv = regexp.MustCompile(`(?i)(?:arxiv\s*:\s*|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5})(?:v\d+)?`)
+var citationURLRE = regexp.MustCompile(`(?i)https?://[^\s<>"'，。；]+`)
+var citationPDFURLRE = regexp.MustCompile(`(?i)\.pdf(?:[?#]|$)`)
+
+func citationPaperURL(s string) string {
+	urls := map[string]bool{}
+	pdfs := map[string]bool{}
+	for _, raw := range citationURLRE.FindAllString(s, -1) {
+		u := strings.TrimRight(raw, ".,;:!?")
+		for _, pair := range [][2]string{{"(", ")"}, {"[", "]"}} {
+			for strings.HasSuffix(u, pair[1]) && strings.Count(u, pair[1]) > strings.Count(u, pair[0]) {
+				u = strings.TrimSuffix(u, pair[1])
+			}
+		}
+		if u == "" {
+			continue
+		}
+		urls[u] = true
+		if citationPDFURLRE.MatchString(u) {
+			pdfs[u] = true
+		}
+	}
+	choices := urls
+	if len(pdfs) > 0 {
+		choices = pdfs
+	}
+	if len(choices) != 1 {
+		return ""
+	}
+	for u := range choices {
+		return u
+	}
+	return ""
+}
 
 func citationIDs(s string, arxiv bool) map[string]bool {
 	result := map[string]bool{}
@@ -165,6 +198,8 @@ func (l *Library) CitationGraph(pid string) (Object, error) {
 				for d := range arxiv {
 					row["source_url"] = "https://arxiv.org/abs/" + d
 				}
+			} else if u := citationPaperURL(content); u != "" {
+				row["source_url"] = u
 			}
 			if target != "" {
 				row["target"] = target

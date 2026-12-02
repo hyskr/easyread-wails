@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/hyskr/easyread/backend/engines"
@@ -67,6 +68,139 @@ func Num(v any) int {
 	return 0
 }
 func Bool(v any) bool { b, _ := v.(bool); return b }
+
+var tableNonProseRE = regexp.MustCompile("(?s)``[^`]*``|`[^`\n]*`|\\$\\$.*?\\$\\$|\\$[^$\n]+\\$|\\b\\d+(?:\\.\\d+)?[eE][+-]?\\d+\\b")
+
+func matrixRows(v any) ([][]any, bool) {
+	if srows, ok := v.([][]string); ok {
+		out := make([][]any, len(srows))
+		for i, r := range srows {
+			out[i] = make([]any, len(r))
+			for j, c := range r {
+				out[i][j] = c
+			}
+		}
+		return out, true
+	}
+	rows, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([][]any, len(rows))
+	for i, raw := range rows {
+		if scells, ok := raw.([]string); ok {
+			cells := make([]any, len(scells))
+			for j, c := range scells {
+				cells[j] = c
+			}
+			out[i] = cells
+			continue
+		}
+		cells, ok := raw.([]any)
+		if !ok {
+			return nil, false
+		}
+		out[i] = cells
+	}
+	return out, true
+}
+
+func isMatrix(v any) bool {
+	_, ok := matrixRows(v)
+	return ok
+}
+
+func sameMatrixShape(a, b any) bool {
+	ra, oka := matrixRows(a)
+	rb, okb := matrixRows(b)
+	if !oka || !okb || len(ra) != len(rb) {
+		return false
+	}
+	for i := range ra {
+		if len(ra[i]) != len(rb[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasTranslatableTableCells(v any) bool {
+	rows, ok := matrixRows(v)
+	if !ok {
+		return false
+	}
+	for _, r := range rows {
+		for _, c := range r {
+			cleaned := tableNonProseRE.ReplaceAllString(fmt.Sprint(c), " ")
+			for _, ch := range cleaned {
+				if unicode.IsLetter(ch) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func cleanMatrixMarkers(v any) any {
+	rows, ok := matrixRows(v)
+	if !ok {
+		return v
+	}
+	out := make([]any, len(rows))
+	for i, r := range rows {
+		cells := make([]any, len(r))
+		for j, c := range r {
+			if s, ok := c.(string); ok {
+				cleaned, _ := Unmark(s)
+				cells[j] = cleaned
+			} else {
+				cells[j] = c
+			}
+		}
+		out[i] = cells
+	}
+	return out
+}
+
+func normalizeTableFields(b Object, initEmpty, read bool) error {
+	id := Str(b["id"])
+	if initEmpty {
+		for _, f := range []string{"head", "rows"} {
+			if b[f] == nil {
+				b[f] = []any{}
+			}
+		}
+	}
+	for _, f := range []string{"head", "rows", "head_zh", "rows_zh"} {
+		if b[f] == nil {
+			continue
+		}
+		if !isMatrix(b[f]) {
+			if initEmpty && id != "" {
+				return fmt.Errorf("%s.%s must be a matrix", id, f)
+			}
+			return fmt.Errorf("table.%s must be a matrix", f)
+		}
+	}
+	for _, pair := range [][2]string{{"head", "head_zh"}, {"rows", "rows_zh"}} {
+		orig, zh := pair[0], pair[1]
+		if read {
+			delete(b, zh)
+			continue
+		}
+		if b[zh] == nil {
+			continue
+		}
+		if len(List(b[orig])) == 0 || !sameMatrixShape(b[orig], b[zh]) {
+			delete(b, zh)
+			continue
+		}
+		b[zh] = cleanMatrixMarkers(b[zh])
+	}
+	return nil
+}
+
 func clone(v Object) Object {
 	b, _ := json.Marshal(v)
 	m := Object{}
@@ -318,18 +452,8 @@ func Normalize(data Object, pages []int, taken map[string]bool) (Object, error) 
 			b["src"] = ""
 		}
 		if t == "table" {
-			for _, field := range []string{"head", "rows"} {
-				if b[field] == nil {
-					b[field] = []any{}
-				}
-				for _, row := range List(b[field]) {
-					if _, ok := row.([]any); !ok {
-						return nil, fmt.Errorf("%s.%s must be a matrix", id, field)
-					}
-				}
-				if _, ok := b[field].([]any); !ok {
-					return nil, fmt.Errorf("%s.%s must be a matrix", id, field)
-				}
+			if err := normalizeTableFields(b, true, false); err != nil {
+				return nil, err
 			}
 		}
 		AttachSentences(b)
@@ -459,19 +583,8 @@ func mergeWithPages(ws *store.Workspace, data, baseline Object, done, pages []in
 			return errors.New("block requires a valid id and type")
 		}
 		if b["type"] == "table" {
-			for _, f := range []string{"head", "rows"} {
-				if b[f] == nil {
-					continue
-				}
-				rows, ok := b[f].([]any)
-				if !ok {
-					return fmt.Errorf("table.%s must be a matrix", f)
-				}
-				for _, row := range rows {
-					if _, ok := row.([]any); !ok {
-						return fmt.Errorf("table.%s must be a matrix", f)
-					}
-				}
+			if err := normalizeTableFields(b, false, read); err != nil {
+				return err
 			}
 		}
 		AttachSentences(b)
@@ -641,9 +754,14 @@ func Todo(blocks []any, figureText bool) Object {
 		if t == "table" || t == "figure" {
 			if Str(b["caption_en"]) != "" && Str(b["caption_zh"]) == "" {
 				out[id+"#caption"] = b["caption_en"]
-				if t == "table" && len(List(b["head"])) > 0 {
-					out[id+"#head"] = b["head"]
-				}
+			}
+		}
+		if t == "table" {
+			if len(List(b["head"])) > 0 && !sameMatrixShape(b["head"], b["head_zh"]) && hasTranslatableTableCells(b["head"]) {
+				out[id+"#head"] = b["head"]
+			}
+			if len(List(b["rows"])) > 0 && !sameMatrixShape(b["rows"], b["rows_zh"]) && hasTranslatableTableCells(b["rows"]) {
+				out[id+"#rows"] = b["rows"]
 			}
 		}
 		if t == "figure" && figureText && Str(b["image_en"]) != "" && Str(b["image_zh"]) == "" {
@@ -663,7 +781,9 @@ func field(b Object, key string) (Object, string, error) {
 	case "image":
 		return b, "image_zh", nil
 	case "head":
-		return b, "head", nil
+		return b, "head_zh", nil
+	case "rows":
+		return b, "rows_zh", nil
 	}
 	i, e := strconv.Atoi(parts[1])
 	items := List(b["items"])
@@ -707,26 +827,21 @@ func Fill(ws *store.Workspace, data, baseline, todo Object, pages []int) error {
 			}
 			value, ok := got[key]
 			if !ok || value == nil || value == "" {
-				if !strings.HasSuffix(key, "#head") {
-					missing = append(missing, key)
-					left[Num(b["page"])] = true
-				}
+				missing = append(missing, key)
+				left[Num(b["page"])] = true
 				continue
 			}
-			if f == "head" {
-				rows, ok := value.([]any)
-				if !ok {
-					return errors.New("translated table head must be a matrix")
+			if f == "head_zh" || f == "rows_zh" {
+				origField := strings.TrimSuffix(f, "_zh")
+				if !isMatrix(value) {
+					return fmt.Errorf("translated table %s must be a matrix", origField)
 				}
-				for _, r := range rows {
-					if _, ok := r.([]any); !ok {
-						return errors.New("translated table head must be a matrix")
-					}
-				}
-				if len(rows) != len(List(dst[f])) {
+				if !sameMatrixShape(value, b[origField]) {
+					missing = append(missing, key)
+					left[Num(b["page"])] = true
 					continue
 				}
-				dst[f] = value
+				dst[f] = cleanMatrixMarkers(value)
 			} else {
 				s, ok := value.(string)
 				if !ok {
@@ -754,7 +869,7 @@ func Fill(ws *store.Workspace, data, baseline, todo Object, pages []int) error {
 	return nil
 }
 
-const schema = `Return ONLY valid JSON. Use {"meta":{"title_en":"","title_zh":"","short_zh":""},"blocks":[],"glossary":[{"en":"term","zh":"translation"}],"references":[{"id":"1","text":"original reference"}]}. Each block has a stable id, type, and page (original PDF page number). Allowed types: heading (en,zh,level,num), para (en,zh), list (ordered,items:[{en,zh}]), math (tex,tag), table (head and rows MUST be two-dimensional arrays, caption_en,caption_zh), figure (box:[x0,y0,x1,y1] normalized 0..1,image_en,image_zh,caption_en,caption_zh), references. Use original reading order, read columns in order. Preserve all content, citations, links, footnotes, equations and numeric values. Never summarize. Footnotes are para blocks with role=footnote and num. Keep display math in math blocks and inline math in $TeX$, escape JSON backslashes. Code examples captioned Fig. or Figure must remain figure blocks with the original number and caption. Other code is a para with fenced code, retaining indentation, symbols, newlines and role=listing or algorithm and num when numbered. Never insert sentence markers in code or math. Preserve leading spaces in translated table row labels. Insert ‖ at matching sentence boundaries in en and zh, never in mathematical norms. Preserve Markdown bold and italic from the supplied source text in both original and translation. Preserve in-paper cross-reference links such as [Table 3](#tab:3) and author-year citations as [Author, 2024](#cite:Author-2024), retaining the same keys in translations. Copy every bibliography entry verbatim with its original page and printed citation key. Keep distinct entries even when their printed keys collide. A references heading appears only once. Never manufacture image filenames or translated_image. Unreadable content must be marked [unclear, see page N], never invented. Do not include headers, watermarks or page numbers.`
+const schema = `Return ONLY valid JSON. Use {"meta":{"title_en":"","title_zh":"","short_zh":""},"blocks":[],"glossary":[{"en":"term","zh":"translation"}],"references":[{"id":"1","text":"original reference"}]}. Each block has a stable id, type, and page (original PDF page number). Allowed types: heading (en,zh,level,num), para (en,zh), list (ordered,items:[{en,zh}]), math (tex,tag), table (head, rows, head_zh, and rows_zh MUST be two-dimensional arrays with matching shapes; put original source cells in head and rows and translated cells in head_zh and rows_zh; omit head_zh and rows_zh in read mode, caption_en,caption_zh), figure (box:[x0,y0,x1,y1] normalized 0..1,image_en,image_zh,caption_en,caption_zh), references. Use original reading order, read columns in order. Preserve all content, citations, links, footnotes, equations and numeric values. Never summarize. Footnotes are para blocks with role=footnote and num. Keep display math in math blocks and inline math in $TeX$, escape JSON backslashes. Code examples captioned Fig. or Figure must remain figure blocks with the original number and caption. Other code is a para with fenced code, retaining indentation, symbols, newlines and role=listing or algorithm and num when numbered. Never insert sentence markers in code or math. Preserve leading spaces in translated table row labels. Insert ‖ at matching sentence boundaries in en and zh, never in mathematical norms. Preserve Markdown bold and italic from the supplied source text in both original and translation. Preserve in-paper cross-reference links such as [Table 3](#tab:3) and author-year citations as [Author, 2024](#cite:Author-2024), retaining the same keys in translations. Copy every bibliography entry verbatim with its original page and printed citation key. Keep distinct entries even when their printed keys collide. A references heading appears only once. Never manufacture image filenames or translated_image. Unreadable content must be marked [unclear, see page N], never invented. Do not include headers, watermarks or page numbers.`
 
 func Prompt(ws *store.Workspace, cfg, paper Object, pages []int, read bool, todo Object) (string, []string) {
 	target := Target(Obj(paper["meta"]), cfg)
@@ -788,22 +903,25 @@ func Prompt(ws *store.Workspace, cfg, paper Object, pages []int, read bool, todo
 			}
 		}
 		content, _ := json.Marshal(marked)
-		fmt.Fprintf(&b, "\nExisting blocks are fixed. Return {\"zh\":{key: translated value},\"meta\":{},\"glossary\":[]}. Translate EVERY supplied key, preserving table matrix shape and markers. Keys and original text:\n%s", content)
+		fmt.Fprintf(&b, "\nExisting blocks are fixed. Return {\"zh\":{key: translated value},\"meta\":{},\"glossary\":[]}. Translate EVERY supplied key, preserving markers. For #head and #rows table keys, return a 2D array with the exact same row and column counts as the input, translating prose cells while keeping numbers, units, and math. Keys and original text:\n%s", content)
 		return b.String(), images
 	}
 	for _, n := range pages {
 		txt := pdf.PromptText(ws, n)
 		fmt.Fprintf(&b, "\n===== PAGE %d =====\n%s\n", n, txt)
 		if Obj(cfg["openai"])["vision"] == true || Str(cfg["engine"]) == "claude" || Str(cfg["engine"]) == "codex" {
+			added := false
 			for _, info := range List(Obj(paper["meta"])["pages"]) {
 				page := Obj(info)
 				if Num(page["n"]) == n {
 					if path, err := safeImage(ws.Root, Str(page["img"])); err == nil {
 						images = append(images, path)
+						added = true
+						break
 					}
 				}
 			}
-			if len(images) > 0 {
+			if added {
 				continue
 			}
 			for _, ext := range []string{"jpg", "png"} {

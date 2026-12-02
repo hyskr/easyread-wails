@@ -53,7 +53,7 @@ func protected(text string) []bool {
 
 var abbreviations = map[string]bool{"e.g": true, "i.e": true, "al": true, "fig": true, "figs": true, "eq": true, "eqs": true, "sec": true, "secs": true, "tab": true, "ref": true, "refs": true, "vs": true, "cf": true, "etc": true, "approx": true, "no": true, "dr": true, "mr": true, "ms": true, "prof": true, "st": true, "app": true, "ch": true, "thm": true, "lem": true, "def": true, "prop": true, "cor": true}
 
-func MarkEnglish(text string) (string, []int) {
+func englishSentenceCuts(text string) []int {
 	r := []rune(text)
 	mask := protected(text)
 	cuts := []int{}
@@ -88,6 +88,12 @@ func MarkEnglish(text string) (string, []int) {
 		}
 		cuts = append(cuts, end)
 	}
+	return cuts
+}
+
+func MarkEnglish(text string) (string, []int) {
+	r := []rune(text)
+	cuts := englishSentenceCuts(text)
 	if len(cuts) == 0 {
 		return text, nil
 	}

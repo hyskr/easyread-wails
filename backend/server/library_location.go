@@ -333,7 +333,7 @@ func (a *App) moveLibrary(body Object) (Object, error) {
 		a.mu.Unlock()
 		return nil, fmt.Errorf("close other reader pages before moving library")
 	}
-	if (a.Jobs != nil && a.Jobs.Busy()) || (a.Bulk != nil && a.Bulk.Busy()) || a.PDFBusy() {
+	if (a.Jobs != nil && a.Jobs.Busy()) || (a.Bulk != nil && a.Bulk.Busy()) || a.PDFBusy() || a.similar.Busy() {
 		a.mu.Unlock()
 		return nil, fmt.Errorf("wait for translation or import tasks to finish")
 	}

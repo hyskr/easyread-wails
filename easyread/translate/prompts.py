@@ -26,7 +26,7 @@ RULES = """翻译要求：
 - 保留粗体和斜体：材料（抽取的文字、英文原文）里 **…** 是原文的粗体，*…* 是斜体，由程序按 PDF 字体标出。en 照录这些标记，译文在对应的词句上用同样的标记；标记成对出现，不跨句子分界 ‖，不放进 $公式$ 和代码。整行加粗的标题、题注开头的编号（Figure 1:）不用标；原文没有粗体或斜体的地方不要自己加。有原页图时以原页为准，补上抽取文字里漏标的。
 - 但要留心原文自己的问题：数字前后对不上（表和正文、两张表之间）、公式和文字说的不一致、符号用错、明显的笔误。发现了就写进 checks，正文照录不改；没有就不写，不要为了写而写，也不要写翻译说明。
 """ + MATH_RULES + TABLE_NOTES + """
-- 表格重排成 table 块，表头译成中文，数字原样。图用 figure 块：尽量给出图在原页中的归一化裁剪框 `box:[x0,y0,x1,y1]`（左上和右下坐标，范围 0 到 1，框住图本身、不含题注），并翻译图内可读的标题、坐标轴、图例、流程框文字和标签到 `image_zh`（使用目标语言），原文写入 `image_en`；没有原页图时不猜裁剪框，看不清或没有文字就留空，不猜。`src` 留空，由程序按 `box` 从原 PDF 裁图。
+- 表格重排成 table 块，原文单元格放 head 和 rows，译文单元格放 head_zh 和 rows_zh，表头和可译单元格译成中文，数字、单位和符号原样；只读原文时省略 head_zh 和 rows_zh。图用 figure 块：尽量给出图在原页中的归一化裁剪框 `box:[x0,y0,x1,y1]`（左上和右下坐标，范围 0 到 1，框住图本身、不含题注），并翻译图内可读的标题、坐标轴、图例、流程框文字和标签到 `image_zh`（使用目标语言），原文写入 `image_en`；没有原页图时不猜裁剪框，看不清或没有文字就留空，不猜。`src` 留空，由程序按 `box` 从原 PDF 裁图。
 - 参考文献列表不翻译：输出一个 references 块，条目放进 references 数组（text 是原文）。id 是这条的引用键：编号式列表写编号（"13"）；作者-年份式写作者的姓和年份，用连字符连起来，一两位作者写全部的姓，三位及以上只写第一作者的姓，姓里的空格去掉，年份带原文的 a/b 后缀，例如 Jimenez-2024、Chen-Jiang-2025、Chen-2026a、DaSilva-2025、Anthropic-2025；字母标签式写标签（JYW+24）。
 - 作者-年份式、字母标签式的文献引用写成链接 [文字](#cite:键)，键和参考文献条目的 id 同一个写法；en 照原文的字，译文按译法写字，键不变。例如 Jimenez et al. (2024) → [Jimenez et al. (2024)](#cite:Jimenez-2024)、[Jimenez 等人（2024）](#cite:Jimenez-2024)；括号里有几条就各写一个链接，方括号留在链接外：[[Jimenez et al., 2024](#cite:Jimenez-2024), [Chen and Jiang, 2025](#cite:Chen-Jiang-2025)]。材料里指向参考文献的 [文字](#) 也这样补上键；一处引用被拆成几个 [文字](#)（作者和年份分开链）时合成一个链接。英文原文里已有的 #cite 链接，译文照样写。编号式引用照旧写 [13]，不写链接。
 - 脚注与参考文献独立：文献引用使用 [13]，脚注标记使用 [^13]（13 换成原编号；符号脚注照原符号写，如 [^*]、[^†]），en/zh 两边保持一致，不要混用。材料里程序已按 PDF 标出的 [^…] 照录在原位。脚注内容单独输出 para 块，加 "role":"footnote","num":"13"（符号脚注写 "num":"*" 这样的原符号），page 填脚注所在页；块的 en/zh 只放脚注正文，不重复编号。脚注不得放入 references 数组，也不能当页脚丢弃。同号文献与脚注可以同时存在；不确定时保留原标记，不猜。标题、作者、单位里不写脚注标记。
@@ -48,7 +48,7 @@ SCHEMA = """只输出紧凑 JSON，不加缩进。没有新术语、参考文献
 - {"id":"s2-1","type":"heading","page":2,"level":1或2,"num":"2.1","en":"Independent questions","zh":"相互独立的题目"}   附录标题加 "appendix": true，摘要标题 num 留空
 - {"id":"p2-5","type":"list","page":2,"ordered":true,"items":[{"en":"…","zh":"…"}]}
 - {"id":"eq1","type":"math","page":3,"tex":"…","tag":"1"}   没有编号不写 tag；多行用 \\begin{aligned}…\\end{aligned}
-- {"id":"tab2","type":"table","page":3,"num":"2","head":[["","题目数","…"]],"rows":[["MATH","5,000","65.5%\\n(0.7%)"]],"align":"lrr","caption_en":"Table 2: …","caption_zh":"表 2：…"}
+- {"id":"tab2","type":"table","page":3,"num":"2","head":[["","Questions","…"]],"head_zh":[["","题目数","…"]],"rows":[["MATH","5,000","65.5%\\n(0.7%)"]],"rows_zh":[["MATH","5,000","65.5%\\n(0.7%)"]],"align":"lrr","caption_en":"Table 2: …","caption_zh":"表 2：…"}
 - {"id":"fig1","type":"figure","page":4,"num":"1","src":"","box":[0.1,0.2,0.9,0.8],"image_en":"图内可读文字原文（没有就留空）","image_zh":"图内文字的译文（没有就留空）","caption_en":"Figure 1: …","caption_zh":"图 1：…"}
 - {"id":"refs","type":"references","page":10,"zh":"参考文献","en":"References"}
 句子对齐：para 和 list 的每一项，en 和 zh 都在两边对应的句子交界处各插一个 ‖，两边 ‖ 个数必须相同。只在两边都断句的地方插：中文把两句英文合成一句时，这两句英文之间不插；一句英文拆成两句中文时，这两句中文之间也不插。只有一句就不插。‖ 不要放进 $公式$ 里，标题、表格、图、题注都不插。
@@ -60,7 +60,7 @@ id 规则：段落 p{页}-{序号}，标题 s{编号，点换成横线}，公式
 _RULES_SWAP = [
     ("可以调整中文语序、拆长句，读起来要像中文母语者写的学术文字。", "可以调整语序、拆长句，读起来要像{L}母语者写的学术文字。"),
     ("首次出现的核心术语写“中文（English）”。已有术语表必须遵守。统计学里 standard error 译“标准误差”。", "首次出现的核心术语写“{L}译名（English）”。已有术语表必须遵守。"),
-    ("表头译成中文", "表头译成{L}"),
+    ("表头和可译单元格译成中文", "表头和可译单元格译成{L}"),
     ("看不清的地方写“此处识别不清，请核对原文第 N 页”", "看不清的地方写“[unclear, see page N]”"),
 ]
 _SCHEMA_SWAP = [
@@ -69,7 +69,7 @@ _SCHEMA_SWAP = [
     ('{"en": "standard error", "zh": "标准误差"}', '{"en": "standard error", "zh": "{L}译名"}'),
     ('"zh":"中文译文第一句。‖第二句。"', '"zh":"{L}译文 … ‖ …"'),
     ('"zh":"相互独立的题目"', '"zh":"…"'),
-    ('"head":[["","题目数","…"]]', '"head":[["","…","…"]]'),
+    ('"head_zh":[["","题目数","…"]]', '"head_zh":[["","…","…"]]'),
     ('"caption_zh":"表 2：…"', '"caption_zh":"…"'),
     ('"caption_zh":"图 1：…"', '"caption_zh":"…"'),
     ('"zh":"参考文献"', '"zh":"…"'),
@@ -151,6 +151,8 @@ def _context(ws: Workspace, pages: list[int], new_blocks: bool = True, skip_head
         lines.append("已有的章节：" + " / ".join(heads))
     if not new_blocks:
         return "\n".join(lines)
+    lines.append("分页处保留原页上的章节标题及其位置。标题前的续句和独立段落都要保留一次；"
+                 "标题在页底时，下一页的正文和列表仍按原来的类型输出。")
     if len(pages) > 1:
         lines.append("本批相邻两页之间，如果页首接着上一页同一自然段，按原文段落合成一个 para，page 填起始页。"
                      "续文只出现一次；新段落、列表、图表和脚注仍各自成块。")
@@ -265,7 +267,12 @@ def _block_text(b: dict) -> str:
     """块的正文：有译文用译文，只读原文、还没译的块用英文。"""
     if b.get("type") == "list":
         return "\n".join(f"- {it.get('zh') or it.get('en', '')}" for it in b.get("items", []))
-    if b.get("type") in ("table", "figure"):
+    if b.get("type") == "table":
+        head = b.get("head_zh") or b.get("head") or []
+        rows = b.get("rows_zh") or b.get("rows") or []
+        cells = [" | ".join(str(c) for c in row) for row in [*head, *rows] if isinstance(row, list)]
+        return "\n".join(filter(None, [b.get("caption_zh") or b.get("caption_en", ""), *cells]))
+    if b.get("type") == "figure":
         return "\n".join(filter(None, [b.get("caption_zh") or b.get("caption_en", ""), b.get("image_zh") or b.get("image_en", "")]))
     if b.get("type") == "math":
         return f"$${b.get('tex', '')}$$"
@@ -300,6 +307,31 @@ def retranslate(ws: Workspace, key: str, hint: str) -> tuple[str, tuple | None]:
     blocks = paper.get("blocks", [])
     idx = next(i for i, b in enumerate(blocks) if b.get("id") == bid)
     b = blocks[idx]
+    near = "\n".join(_block_text(x) for x in blocks[max(0, idx - 2): idx + 3] if x is not b)
+    gl = "；".join(_glossary_items(paper))
+    target = langs.of_paper(paper.get("meta"))
+    if field == "table":
+        orig: dict[str, object] = {}
+        prev: dict[str, object] = {}
+        if b.get("caption_en"):
+            orig["caption"] = b.get("caption_en", "")
+            prev["caption"] = b.get("caption_zh", "")
+        for f in ("head", "rows"):
+            if b.get(f):
+                orig[f] = b[f]
+                if b.get(f"{f}_zh") is not None:
+                    prev[f] = b[f"{f}_zh"]
+        payload = json.dumps({"original": orig, "previous_translation": prev, "hint": hint}, ensure_ascii=False)
+        return (f"请将或重新翻译下面这篇学术论文表格，译成{langs.prompt_name(target)}。\n{rules(target)}\n\n术语表：{gl}\n\n前后文（译文）：\n{near}\n\n"
+                + f"表格原文与当前译文：\n{payload}\n\n"
+                + '只输出 JSON，键与 original 一致（包含出现的 "caption"、"head"、"rows"）；head 和 rows 保持二维数组行列数完全一致，保留数字、单位和 $...$ 公式，自然语言单元格译成目标语言。'), None
+    if field in ("head", "rows"):
+        orig_m = b.get(field) or []
+        prev_m = b.get(f"{field}_zh")
+        payload = json.dumps({"original": orig_m, "previous_translation": prev_m, "hint": hint}, ensure_ascii=False)
+        return (f"请翻译或重新翻译表格的 {field}，译成{langs.prompt_name(target)}。\n{rules(target)}\n\n术语表：{gl}\n\n"
+                + f"{payload}\n\n"
+                + '只输出 JSON：{"zh": [[...]]}，保持二维数组行列数不变，保留数字、单位和 $...$ 公式。'), None
     if field == "caption":
         en, zh = b.get("caption_en", ""), b.get("caption_zh", "")
     elif field == "image":
@@ -314,9 +346,6 @@ def retranslate(ws: Workspace, key: str, hint: str) -> tuple[str, tuple | None]:
         marked, cut = sentences.mark_en(en, src.get("sents") if sentences.valid(src) else None)
         if cut:
             en, ends = marked, (src.get("en", ""), cut)
-    near = "\n".join(_block_text(x) for x in blocks[max(0, idx - 2): idx + 3] if x is not b)
-    gl = "；".join(_glossary_items(paper))
-    target = langs.of_paper(paper.get("meta"))
     return (f"请重新翻译论文里的一段，译成{langs.prompt_name(target)}。\n{rules(target)}\n\n术语表：{gl}\n\n前后文（译文）：\n{near}\n\n"
             f"英文原文：\n{en}\n\n现在的译文：\n{zh}\n\n"
             + (f"读者觉得不好的地方：{hint}\n\n" if hint else "")

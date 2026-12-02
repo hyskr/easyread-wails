@@ -29,7 +29,7 @@ def fill_engine(calls: list, skip: set = frozenset()):
         assert "这次只翻译第" in prompt
         items = json.loads(prompt.split("要翻译的内容（键 → 英文）：\n", 1)[1])
         calls.append(sorted(items))
-        zh = {k: ([["模型", "准确率"]] if k.endswith("#head") else "中文 " + k) for k in items if k not in skip}
+        zh = {k: ([["模型", "准确率"]] if k.endswith("#head") else [["甲", "1"]] if k.endswith("#rows") else "中文 " + k) for k in items if k not in skip}
         return json.dumps({"zh": zh})
     return run
 
@@ -74,8 +74,10 @@ class ReadModeTest(unittest.TestCase):
         tab = next(b for b in paper["blocks"] if b["id"] == "tab1")
         self.assertEqual(p1["zh"], "中文 p1-1")
         self.assertEqual(tab["caption_zh"], "中文 tab1#caption")
-        self.assertEqual(tab["head"], [["模型", "准确率"]])
-        self.assertEqual(calls[0], ["p1-1", "tab1#caption", "tab1#head"])
+        self.assertEqual(tab["head"], [["Model", "Acc"]])
+        self.assertEqual(tab["head_zh"], [["模型", "准确率"]])
+        self.assertEqual(tab["rows_zh"], [["甲", "1"]])
+        self.assertEqual(calls[0], ["p1-1", "tab1#caption", "tab1#head", "tab1#rows"])
 
     def test_missing_key_retried_only_for_rest(self):
         self.read_all()

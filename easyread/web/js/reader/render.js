@@ -30,9 +30,27 @@
     return [b.zh || "", b.en || ""];
   }
   PR.agentText = function (key) { const [zh, en] = fields(key); return zh || en; };
+  const TABLE_NON_PROSE_RE = /``[^`]*``|`[^`\n]*`|\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\b\d+(?:\.\d+)?[eE][+-]?\d+\b/g;
+  function tableRows(value) {
+    if (!Array.isArray(value) || !value.length) return [];
+    if (value.every((row) => !Array.isArray(row))) return [value];
+    return value.map((row) => Array.isArray(row) ? row : [row]);
+  }
+  PR.hasTableZh = (b) => !!(b && b.type === "table" && (tableRows(b.head_zh).length || tableRows(b.rows_zh).length));
+  PR.tableHasTranslatableText = (b) => {
+    if (!b || b.type !== "table") return false;
+    for (const m of [tableRows(b.head), tableRows(b.rows)]) {
+      for (const r of m) {
+        for (const c of r) {
+          if (/\p{L}/u.test(String(c ?? "").replace(TABLE_NON_PROSE_RE, " "))) return true;
+        }
+      }
+    }
+    return false;
+  };
   /* 这处还没有译文、正文排的是英文原文（只读原文） */
   PR.isEnKey = function (key) { const [zh, en] = fields(key); return !zh && !!en && !PR.editOf(key); };
-  PR.hasZh = (b) => !!(b.zh || b.caption_zh || b.image_zh || PR.hasTranslatedFigure(b) || (Array.isArray(b.items) && b.items.some((i) => i && i.zh)));
+  PR.hasZh = (b) => !!(b.zh || b.caption_zh || b.image_zh || PR.hasTranslatedFigure(b) || PR.hasTableZh(b) || (Array.isArray(b.items) && b.items.some((i) => i && i.zh)));
   PR.editOf = function (key) { const e = (S.reader.edits || {})[key]; return e && e.zh != null ? e : null; };
   PR.textFor = function (key) { const e = PR.editOf(key); return e ? e.zh : PR.agentText(key); };
   PR.isStale = function (key) { const e = PR.editOf(key); return !!(e && e.base && e.base !== PR.hashText(PR.agentText(key))); };
@@ -95,14 +113,12 @@
     const en = PR.isEnKey(key) ? ' lang="en"' : "";
     return '<div class="caption"><div class="zh' + (en ? " en-main" : "") + '"' + en + ' data-key="' + key + '">' + body + staleTag(key) + "</div>" + enIfZh(key, b.caption_en) + "</div>";
   }
-  function tableRows(value) {
-    if (!Array.isArray(value) || !value.length) return [];
-    if (value.every((row) => !Array.isArray(row))) return [value];
-    return value.map((row) => Array.isArray(row) ? row : [row]);
-  }
   // Older translations sometimes store a whole table note in the last row's first cell.
-  PR.tableParts = function (b) {
-    const head = tableRows(b.head), rows = tableRows(b.rows);
+  PR.tableParts = function (b, lang) {
+    const useZh = lang === "zh" ? true : lang === "en" ? false : PR.hasTableZh(b) && !(PR.originalFirst && PR.originalFirst());
+    const rawHead = useZh && tableRows(b.head_zh).length ? b.head_zh : b.head;
+    const rawRows = useZh && tableRows(b.rows_zh).length ? b.rows_zh : b.rows;
+    const head = tableRows(rawHead), rows = tableRows(rawRows);
     const notes = [];
     let end = rows.length;
     if (head.some(r => r.length > 1) || rows.some(r => r.length > 1)) {
@@ -152,13 +168,27 @@
     },
     math: (b) => '<div class="math-row"><div class="math-body">' + PR.tex(b.tex, true) + "</div>" + (b.tag ? '<div class="math-tag">(' + PR.esc(b.tag) + ")</div>" : "") + "</div>",
     table(b) {
-      const parts = PR.tableParts(b);
       const al = (b.align || "").split("");
       const style = (i) => (al[i] ? ' style="text-align:' + ({ l: "left", r: "right", c: "center" }[al[i]] || "left") + '"' : "");
-      const head = parts.head.map((r) => "<tr>" + r.map((c, i) => "<th" + style(i) + ">" + cell(c, b) + "</th>").join("") + "</tr>").join("");
-      const rows = parts.rows.map((r) => "<tr>" + r.map((c, i) => "<td" + style(i) + ">" + cell(c, b) + "</td>").join("") + "</tr>").join("");
-      const table = '<div class="tbl-wrap"><table class="tbl"><thead>' + head + "</thead><tbody>" + rows + "</tbody></table></div>";
-      return (b.caption_pos === "above" ? captionHtml(b) + table : table + captionHtml(b)) + PR.tableNotesHtml(parts.notes, b);
+      const renderTable = (parts, cls, attrs) => {
+        const head = parts.head.map((r) => "<tr>" + r.map((c, i) => "<th" + style(i) + ">" + cell(c, b) + "</th>").join("") + "</tr>").join("");
+        const rows = parts.rows.map((r) => "<tr>" + r.map((c, i) => "<td" + style(i) + ">" + cell(c, b) + "</td>").join("") + "</tr>").join("");
+        return '<div class="tbl-wrap' + cls + '"' + attrs + '><table class="tbl"><thead>' + head + "</thead><tbody>" + rows + "</tbody></table></div>";
+      };
+      let tableHtml, notes;
+      if (PR.hasTableZh(b)) {
+        const zhParts = PR.tableParts(b, "zh"), enParts = PR.tableParts(b, "en");
+        tableHtml = '<div class="table-bilingual">' + renderTable(zhParts, " zh paired-translation", "") + renderTable(enParts, " en", ' lang="en"') + "</div>";
+        notes = zhParts.notes.length ? zhParts.notes : enParts.notes;
+      } else {
+        const parts = PR.tableParts(b, "en");
+        tableHtml = renderTable(parts, "", "");
+        notes = parts.notes;
+      }
+      const translateBtn = PR.store.mode === "server" && PR.canAsk() && !PR.hasTableZh(b) && PR.tableHasTranslatableText(b)
+        ? '<p class="table-actions"><button class="btn sm line" data-t="translate-table"' + (jobRunning() ? ' disabled' : '') + '>' + PR.t("翻译表格") + "</button></p>"
+        : "";
+      return (b.caption_pos === "above" ? captionHtml(b) + tableHtml : tableHtml + captionHtml(b)) + PR.tableNotesHtml(notes, b) + translateBtn;
     },
     figure(b) {
       // 图按原 PDF 的物理尺寸（1pt = 4/3 CSS px）显示，和原页一致；版心放不下时 max-width:100% 兜底。

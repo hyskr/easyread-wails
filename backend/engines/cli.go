@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -78,7 +79,41 @@ func cliRun(ctx context.Context, cfg Object, prompt, cwd string, images []string
 				}
 			}
 		}
-		prompt += "\nYou may read the supplied paper and use available web search for relevant sources. Cite source URLs. Do not modify files or run commands."
+		if engine == "codex" {
+			extractSrc := filepath.Join(cwd, "extract")
+			if entries, err := os.ReadDir(extractSrc); err == nil {
+				extractDst := filepath.Join(work, "extract")
+				_ = os.MkdirAll(extractDst, 0700)
+				copied, totalBytes := 0, 0
+				pageTxtRE := regexp.MustCompile(`^page-[0-9]{3,6}\.txt$`)
+				for _, entry := range entries {
+					if copied >= 500 || totalBytes >= 16<<20 {
+						break
+					}
+					if !pageTxtRE.MatchString(entry.Name()) {
+						continue
+					}
+					srcPath := filepath.Join(extractSrc, entry.Name())
+					info, err := os.Lstat(srcPath)
+					if err != nil || !info.Mode().IsRegular() || info.Size() > 2<<20 {
+						continue
+					}
+					if b, err := os.ReadFile(srcPath); err == nil {
+						if totalBytes+len(b) > 16<<20 {
+							break
+						}
+						if err = os.WriteFile(filepath.Join(extractDst, entry.Name()), b, 0400); err != nil {
+							return "", nil, err
+						}
+						copied++
+						totalBytes += len(b)
+					}
+				}
+			}
+			prompt += "\n\nYou may read and search the paper files and use available web search/fetch tools when the question needs external sources. Cite source URLs for web claims and distinguish them from the paper. If a tool is unavailable, say so; never pretend to have searched. When needed to verify the original text, you may use read-only commands such as rg or jq to inspect `paper.json` and `extract/page-*.txt` in the current paper directory. Do not modify files or run commands for other purposes."
+		} else {
+			prompt += "\nYou may read the supplied paper and use available web search for relevant sources. Cite source URLs. Do not modify files or run commands."
+		}
 	}
 	for i, p := range images {
 		if !filepath.IsAbs(p) {
@@ -245,6 +280,8 @@ runProcess:
 	events := []Object{}
 	var raw strings.Builder
 	var streamed strings.Builder
+	codexItemText := map[string]string{}
+	agyStreamed := ""
 	used := Object{}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 4096), 16<<20)
@@ -276,10 +313,58 @@ runProcess:
 				piece = str(part["text"])
 			}
 		}
-		if engine == "codex" && str(ev["type"]) == "item.completed" {
-			it := obj(ev["item"])
-			if str(it["type"]) == "agent_message" {
-				piece = str(it["text"])
+		if engine == "codex" {
+			evType := str(ev["type"])
+			if evType == "item.agent_message.delta" || evType == "agent_message_delta" {
+				itemID := str(ev["item_id"])
+				if itemID == "" {
+					itemID = "_default"
+				}
+				delta := str(ev["delta"])
+				if delta == "" {
+					delta = str(obj(ev["delta"])["text"])
+				}
+				if delta != "" {
+					codexItemText[itemID] += delta
+					piece = delta
+				}
+			} else if evType == "item.updated" || evType == "item.completed" {
+				it := obj(ev["item"])
+				if str(it["type"]) == "agent_message" {
+					itemID := str(it["id"])
+					if itemID == "" {
+						itemID = "_default"
+					}
+					full := str(it["text"])
+					prev := codexItemText[itemID]
+					if full != "" {
+						if prev == "" {
+							piece = full
+							codexItemText[itemID] = full
+						} else if strings.HasPrefix(full, prev) {
+							piece = full[len(prev):]
+							codexItemText[itemID] = full
+						}
+					}
+				}
+			}
+		}
+		if engine == "agy" {
+			switch str(ev["event"]) {
+			case "delta", "content_block_delta":
+				delta := firstNonEmptyString(str(ev["delta"]), str(obj(ev["delta"])["text"]), str(ev["text"]))
+				if delta != "" {
+					agyStreamed += delta
+					piece = delta
+				}
+			case "assistant":
+				full := firstNonEmptyString(str(obj(ev["message"])["content"]), str(ev["text"]), str(ev["content"]))
+				piece = nextStreamChunk(&agyStreamed, full, true)
+			case "result":
+				r := obj(ev["result"])
+				if st := str(r["status"]); st == "" || st == "SUCCESS" {
+					piece = nextStreamChunk(&agyStreamed, str(r["response"]), false)
+				}
 			}
 		}
 		if piece != "" && emit != nil {
@@ -382,6 +467,15 @@ runProcess:
 		if b, e := os.ReadFile(last); e == nil && len(bytes.TrimSpace(b)) > 0 {
 			answer = string(b)
 		}
+		if strings.TrimSpace(answer) == "" && codexItemText["_default"] != "" {
+			answer = codexItemText["_default"]
+		} else if strings.TrimSpace(answer) == "" && len(codexItemText) > 0 {
+			var parts []string
+			for _, id := range sortedStreamKeys(codexItemText) {
+				parts = append(parts, codexItemText[id])
+			}
+			answer = strings.Join(parts, "")
+		}
 	}
 	answer = strings.TrimSpace(answer)
 	if answer == "" {
@@ -393,6 +487,44 @@ runProcess:
 		}
 	}
 	return answer, used, nil
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, s := range values {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func nextStreamChunk(seen *string, full string, appendNonPrefix bool) string {
+	if full == "" {
+		return ""
+	}
+	if *seen == "" {
+		*seen = full
+		return full
+	}
+	if strings.HasPrefix(full, *seen) {
+		delta := full[len(*seen):]
+		*seen = full
+		return delta
+	}
+	if appendNonPrefix && !strings.HasPrefix(*seen, full) {
+		*seen += full
+		return full
+	}
+	return ""
+}
+
+func sortedStreamKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 func cliUsage(u Object, engine string) Object {
 	r := Usage(u)

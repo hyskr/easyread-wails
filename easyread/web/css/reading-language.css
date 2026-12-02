@@ -29,6 +29,11 @@ body.original-first #paper .show-en .paired-translation {
   display: block; margin: .55em 0 .2em; padding-left: .9em;
   border-left: 2px solid var(--rule); font-size: .84em; line-height: 1.66; color: var(--ink-2);
 }
+body.original-first #paper .table-bilingual > .tbl-wrap.en { margin: 0; padding: 0; border: 0; }
+body.original-first.mode-bi #paper .table-bilingual > .tbl-wrap.paired-translation,
+body.original-first #paper .show-en .table-bilingual > .tbl-wrap.paired-translation {
+  margin: .75em 0 0; padding-left: 0; border-left: 0; font-size: 1em; color: var(--ink);
+}
 body.original-first #paper .blk-heading .heading-original { font-weight: 600; line-height: 1.5; text-align: left; }
 body.original-first #paper .h1 .heading-original { font-size: 1.28em; }
 body.original-first #paper .h2 .heading-original { font-size: 1.08em; }
@@ -43,15 +48,14 @@ body.original-first .paper-head .title-en { font-family: inherit; font-style: no
 /* Aa 只管排版：标签列按最长的标签自适应，中英文界面都不挤 */
 #settings.menu { width: 300px; max-width: calc(100vw - 24px); box-sizing: border-box; }
 html[lang="en"] #settings.menu { width: 330px; }
+#settings .type-slider { grid-template-columns: 3em 24px minmax(0, 1fr) 24px auto; }
+html[lang="en"] #settings .type-slider { grid-template-columns: 6em 24px minmax(0, 1fr) 24px auto; }
+#settings .type-value input { width: 4ch; }
 #settings.menu .row:not(.hintrow) { display: grid; grid-template-columns: 5.2em minmax(0, 1fr); align-items: center; gap: 12px; }
 html[lang="en"] #settings.menu .row:not(.hintrow) { grid-template-columns: 6.6em minmax(0, 1fr); }
 #settings.menu .row > span { width: auto; white-space: nowrap; }
 #settings.menu .row > .seg { justify-self: end; }
 #settings.menu .row > select.input { justify-self: end; width: 100%; min-width: 0; height: 30px; font-size: 12.5px; text-overflow: ellipsis; }
-#settings.menu .slider { grid-template-columns: 5.2em minmax(0, 1fr) 4.2em !important; }
-html[lang="en"] #settings.menu .slider { grid-template-columns: 6.6em minmax(0, 1fr) 4.2em !important; }
-#settings.menu .slider input { width: 100%; min-width: 0; margin: 0; }
-#settings.menu .slider b { min-width: 0; white-space: nowrap; }
 #settings .view-row-narrow { display: none !important; }
 
 @media (max-width: 760px) {

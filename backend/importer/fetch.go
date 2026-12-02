@@ -15,6 +15,10 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 type M = map[string]any
@@ -154,6 +158,34 @@ func arxiv(ctx context.Context, aid string) ([]byte, string, M, error) {
 	}
 	return b, name(aid), meta, nil
 }
+func citedWords(s string) string {
+	return strings.Join(strings.FieldsFunc(cases.Fold().String(norm.NFKC.String(s)), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	}), " ")
+}
+
+// FetchCitedText queries Semantic Scholar by bibliography entry text and accepts a match only if its title occurs in the entry.
+func FetchCitedText(ctx context.Context, text string) ([]byte, string, M, error) {
+	entry := " " + citedWords(text) + " "
+	if strings.TrimSpace(text) == "" {
+		return nil, "", nil, errors.New("未找到可确认的论文，请提供链接或 PDF。")
+	}
+	p, err := jsonGet(ctx, s2+"search/match?query="+url.QueryEscape(text)+"&fields="+fields)
+	if err != nil {
+		return nil, "", nil, errors.New("未找到可确认的论文，请提供链接或 PDF。")
+	}
+	rows := arr(p["data"])
+	if len(rows) == 0 {
+		return nil, "", nil, errors.New("未找到可确认的论文，请提供链接或 PDF。")
+	}
+	paper := obj(rows[0])
+	title := citedWords(str(paper["title"]))
+	if len([]rune(title)) < 10 || !strings.Contains(entry, " "+title+" ") {
+		return nil, "", nil, errors.New("未找到可确认的论文，请提供链接或 PDF。")
+	}
+	return fromS2(ctx, paper)
+}
+
 func fromS2(ctx context.Context, p M) ([]byte, string, M, error) {
 	if len(p) == 0 {
 		return nil, "", nil, errors.New("paper not found on Semantic Scholar")

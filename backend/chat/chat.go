@@ -209,6 +209,9 @@ func Mutate(ws *store.Workspace, action string, body M) (M, error) {
 func appendPair(ws *store.Workspace, tid string, u M, text, modelID, model string, usage M, found M) (M, error) {
 	stamp := time.Now().UTC().Format(time.RFC3339Nano)
 	a := M{"id": id("m"), "role": "assistant", "content": text, "at": stamp, "model": model, "anchor": u["anchor"], "note": u["note"], "answer_style": u["answer_style"], "usage": usage}
+	if name := str(u["answer_style_name"]); name != "" {
+		a["answer_style_name"] = name
+	}
 	if found != nil {
 		a["sources"] = found["sources"]
 		a["missing"] = found["missing"]
@@ -380,6 +383,19 @@ func firstString(values ...string) string {
 	return ""
 }
 
+func appendMatrixText(b *strings.Builder, v any) {
+	for _, r := range arr(v) {
+		cells := []string{}
+		for _, c := range arr(r) {
+			cells = append(cells, fmt.Sprint(c))
+		}
+		if len(cells) > 0 {
+			b.WriteByte('\n')
+			b.WriteString(strings.Join(cells, " | "))
+		}
+	}
+}
+
 func blockText(b M) string {
 	text := firstString(str(b["en"]), str(b["caption_en"]), str(b["zh"]), str(b["caption_zh"]), str(b["tex"]))
 	if b["type"] == "list" || (text == "" && len(arr(b["items"])) > 0) {
@@ -390,21 +406,34 @@ func blockText(b M) string {
 		text = strings.Join(lines, "\n")
 	}
 	if b["type"] == "table" {
-		for _, v := range append(arr(b["head"]), arr(b["rows"])...) {
-			cells := []string{}
-			for _, c := range arr(v) {
-				cells = append(cells, fmt.Sprint(c))
+		var sb strings.Builder
+		sb.WriteString(text)
+		appendMatrixText(&sb, b["head"])
+		appendMatrixText(&sb, b["rows"])
+		if len(arr(b["head_zh"])) > 0 || len(arr(b["rows_zh"])) > 0 {
+			appendMatrixText(&sb, b["head_zh"])
+			appendMatrixText(&sb, b["rows_zh"])
+		}
+		text = sb.String()
+	}
+	if b["type"] == "figure" {
+		for _, imgText := range []string{str(b["image_en"]), str(b["image_zh"])} {
+			if imgText != "" && !strings.Contains(text, imgText) {
+				if text != "" {
+					text += "\n"
+				}
+				text += imgText
 			}
-			text += "\n" + strings.Join(cells, " | ")
 		}
 	}
 	return text
 }
 
-//go:embed styles.json
-var styleJSON []byte
-
 func prompt(ws *store.Workspace, past []any, u M) string {
+	return promptWithStyle(ws, past, u, "")
+}
+
+func promptWithStyle(ws *store.Workspace, past []any, u M, customPrompt string) string {
 	paper, _ := ws.Load("paper")
 	meta := obj(paper["meta"])
 	parts := []string{}
@@ -422,20 +451,9 @@ func prompt(ws *store.Workspace, past []any, u M) string {
 		}
 		parts = append(parts, fmt.Sprintf("[%v] %s", b["id"], s))
 	}
-	style := "Reply in the paper's target language, normally Chinese, directly and concretely."
-	switch u["answer_style"] {
-	case "ste100":
-		style = "只输出中文。借鉴 ASD-STE100 简明技术写作原则，用短句、主动语态、稳定术语；保留条件、数值及不确定性。不声称符合英文标准。"
-	case "xray":
-		style = "用中文精读回答。说明作者动机、设计必要性、公式符号与能手算的小例子，核对实验对照。缺失依据明确说论文没有报告。只回答当前问题。"
-	}
-	var styles map[string]string
-	_ = json.Unmarshal(styleJSON, &styles)
-	if u["answer_style"] == "ste100" {
-		style = styles["STE100_INSTRUCTIONS"]
-	}
-	if u["answer_style"] == "xray" {
-		style = styles["XRAY_INSTRUCTIONS"]
+	style := customPrompt
+	if style == "" {
+		style = BuiltinPrompt(str(u["answer_style"]), meta)
 	}
 	history := past
 	if len(history) > 12 {
@@ -507,16 +525,40 @@ func (index *PassageIndex) Handle(w http.ResponseWriter, r *http.Request, ws *st
 	if e != nil {
 		return e
 	}
-	style := str(body["answer_style"])
-	if style == "" {
-		style = str(t["answer_style"])
+	_, hasStyle := body["answer_style"]
+	var style string
+	if hasStyle {
+		style, e = ParseAnswerStyle(body["answer_style"])
+		if e != nil {
+			return e
+		}
+	} else if s := str(t["answer_style"]); s != "" {
+		style = s
+	} else {
+		style = str(obj(cfg["answer_prompts"])["default"])
+		if style == "" {
+			style = DefaultStyle
+		}
 	}
-	if style == "" {
-		style = "standard"
+	var template M
+	if IsCustomStyleID(style) {
+		for _, raw := range arr(obj(cfg["answer_prompts"])["templates"]) {
+			item := obj(raw)
+			if str(item["id"]) == style {
+				template = item
+				break
+			}
+		}
+		if template == nil {
+			if hasStyle {
+				return errors.New("该提示词已删除，请重新选择回答方式")
+			}
+			style = DefaultStyle
+		}
+	} else if !IsBuiltinStyle(style) {
+		style = DefaultStyle
 	}
-	if style != "standard" && style != "ste100" && style != "xray" {
-		return errors.New("invalid answer style")
-	}
+	customPrompt := str(template["prompt"])
 	ec, m, e := engines.EngineConfig(cfg, str(body["model"]))
 	if e != nil {
 		return e
@@ -570,6 +612,9 @@ func (index *PassageIndex) Handle(w http.ResponseWriter, r *http.Request, ws *st
 		refs = refs[:12]
 	}
 	u := M{"content": text, "anchor": body["anchor"], "quote": clip(str(body["quote"]), 1000), "note": body["note"], "refs": refs, "answer_style": style, "chat_options": options, "images": images, "documents": documents}
+	if template != nil {
+		u["answer_style_name"] = str(template["name"])
+	}
 	if len(refs) > 0 && str(u["anchor"]) == "" {
 		u["anchor"] = obj(refs[0])["anchor"]
 		u["quote"] = clip(str(obj(refs[0])["quote"]), 1000)
@@ -577,7 +622,11 @@ func (index *PassageIndex) Handle(w http.ResponseWriter, r *http.Request, ws *st
 	past := arr(t["messages"])
 	send := sender(w)
 	model := engines.Label(m)
-	if e = send(M{"model": model, "thread": tid, "answer_style": style}); e != nil {
+	header := M{"model": model, "thread": tid, "answer_style": style}
+	if template != nil {
+		header["answer_style_name"] = str(template["name"])
+	}
+	if e = send(header); e != nil {
 		return nil
 	}
 	var answer strings.Builder
@@ -623,11 +672,15 @@ func (index *PassageIndex) Handle(w http.ResponseWriter, r *http.Request, ws *st
 				msg := obj(v)
 				history = append(history, M{"role": msg["role"], "content": msg["content"]})
 			}
-			focus, _ := json.Marshal(M{"question": text, "quote": u["quote"], "references": refs, "documents": documents, "conversation": history, "answer_style": style})
+			focusPayload := M{"question": text, "quote": u["quote"], "references": refs, "documents": documents, "conversation": history, "answer_style": style}
+			if customPrompt != "" {
+				focusPayload["answer_instructions"] = customPrompt
+			}
+			focus, _ := json.Marshal(focusPayload)
 			question = evidencePrompt(found) + "\n" + string(focus)
 		}
 	} else {
-		question = prompt(ws, past, u)
+		question = promptWithStyle(ws, past, u, customPrompt)
 	}
 	if question != "" {
 		var used M

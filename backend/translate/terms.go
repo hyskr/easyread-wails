@@ -158,14 +158,20 @@ func UnifyTermsWithSources(paper, data, enOf Object) {
 				fix(Obj(x), "en", "zh")
 			}
 			if v["type"] == "table" {
-				raw := Str(v["caption_en"]) + " " + Str(v["en"])
+				raw := Str(v["caption_en"]) + " " + Str(v["en"]) + " " + matrixJoinText(v["head"]) + " " + matrixJoinText(v["rows"])
 				if occurrences(raw, en, true, true) > 0 {
-					for _, f := range []string{"head", "rows"} {
-						for _, row := range List(v[f]) {
-							cells := List(row)
-							for i, cell := range cells {
-								if strings.TrimSpace(Str(cell)) == mine {
-									cells[i] = old
+					if v["head_zh"] != nil || v["rows_zh"] != nil {
+						for _, pair := range [][2]string{{"head", "head_zh"}, {"rows", "rows_zh"}} {
+							swapMatrixTerms(v[pair[0]], v[pair[1]], en, mine, old, keep)
+						}
+					} else {
+						for _, f := range []string{"head", "rows"} {
+							for _, row := range List(v[f]) {
+								cells := List(row)
+								for i, cell := range cells {
+									if strings.TrimSpace(Str(cell)) == mine {
+										cells[i] = old
+									}
 								}
 							}
 						}
@@ -176,10 +182,61 @@ func UnifyTermsWithSources(paper, data, enOf Object) {
 		for key, value := range Obj(data["zh"]) {
 			if s, ok := value.(string); ok {
 				Obj(data["zh"])[key] = swapTerm(Str(enOf[key]), s, en, mine, old, keep)
+			} else if isMatrix(value) {
+				swapMatrixTerms(enOf[key], value, en, mine, old, keep)
 			}
 		}
 	}
 	if data["glossary"] != nil {
 		data["glossary"] = remaining
+	}
+}
+
+func matrixJoinText(v any) string {
+	rows, ok := matrixRows(v)
+	if !ok {
+		return ""
+	}
+	parts := []string{}
+	for _, r := range rows {
+		for _, c := range r {
+			if s := strings.TrimSpace(Str(c)); s != "" {
+				parts = append(parts, s)
+			}
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func swapMatrixTerms(src, dst any, en, mine, old string, keep []string) {
+	dstRows, ok := dst.([]any)
+	if !ok {
+		return
+	}
+	srcRows, _ := matrixRows(src)
+	for rIdx, rawRow := range dstRows {
+		cells, ok := rawRow.([]any)
+		if !ok {
+			continue
+		}
+		var srcCells []any
+		if rIdx < len(srcRows) {
+			srcCells = srcRows[rIdx]
+		}
+		for cIdx, cell := range cells {
+			s, ok := cell.(string)
+			if !ok {
+				continue
+			}
+			origCell := ""
+			if cIdx < len(srcCells) {
+				origCell = Str(srcCells[cIdx])
+			}
+			if origCell != "" {
+				cells[cIdx] = swapTerm(origCell, s, en, mine, old, keep)
+			} else if strings.TrimSpace(s) == mine {
+				cells[cIdx] = old
+			}
+		}
 	}
 }
