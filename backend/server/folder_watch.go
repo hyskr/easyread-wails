@@ -29,6 +29,8 @@ type watchOptions struct {
 	Members           map[string]string  `json:"members,omitempty"`
 }
 type folderWatch struct {
+	// changeMu serializes configuration changes with file imports. Listings only acquire mu.
+	changeMu     sync.Mutex
 	scanMu       sync.Mutex
 	projectScans map[string]Object
 	mu           sync.Mutex
@@ -95,6 +97,8 @@ func (a *App) configureWatch(b Object) error {
 		return err
 	}
 	w := &a.watch
+	w.changeMu.Lock()
+	defer w.changeMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	roots := map[string]*watchOptions{}
@@ -253,9 +257,9 @@ func (a *App) scanFolder(key string, opt *watchOptions) error {
 		}
 		path := filepath.Join(opt.Path, filepath.FromSlash(rel))
 		data, readErr := readWatchFile(path, stamp)
-		w.mu.Lock()
+		w.changeMu.Lock()
 		if w.roots[key] != opt || a.background.Err() != nil {
-			w.mu.Unlock()
+			w.changeMu.Unlock()
 			return nil
 		}
 		var pid string
@@ -263,7 +267,7 @@ func (a *App) scanFolder(key string, opt *watchOptions) error {
 		if readErr == nil {
 			pid, settled, readErr = a.importWatchedFile(opt, rel, path, data, opt.AutoTranslate && !sameStamp(opt.TranslateBaseline[rel], stamp))
 		}
-		w.mu.Unlock()
+		w.changeMu.Unlock()
 		if pid != "" && opt.Project != "" {
 			updated.Members[rel] = pid
 		}
@@ -279,6 +283,8 @@ func (a *App) scanFolder(key string, opt *watchOptions) error {
 			scan["state"] = "scanning"
 		}
 	}
+	w.changeMu.Lock()
+	defer w.changeMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.roots[key] != opt {

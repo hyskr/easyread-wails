@@ -69,6 +69,29 @@ func TestProjectRulesScanAndMove(t *testing.T) {
 	scan("scanning")
 	a.pollFolders()
 	scan("error")
+	// A stable replacement for the incomplete file is outside the enable-time baseline.
+	if err := os.WriteFile(bad, append(tinyPDF(), ' '), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.pollFolders()
+	a.pollFolders()
+	scan("ready")
+	members := array(object(projects()[0])["papers"])
+	if len(members) != 2 {
+		t.Fatal(members)
+	}
+	for _, member := range members {
+		if member != ws.ID() {
+			added, err := a.Library.Workspace(text(member))
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := added.Load("job")
+			if err != nil || job["type"] != "translate" {
+				t.Fatal(job, err)
+			}
+		}
+	}
 	post("project-category", Object{"source": "Reading", "target": "Renamed"})
 	if row := object(projects()[0]); row["id"] != id || row["category"] != "Renamed" {
 		t.Fatal(row)

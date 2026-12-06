@@ -116,6 +116,8 @@ func (a *App) configureProjectFolder(raw string, enabled bool, workspace, autoTr
 		key = "project:workspace:" + space
 	}
 	w := &a.watch
+	w.changeMu.Lock()
+	defer w.changeMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	old := w.roots[key]
@@ -149,7 +151,9 @@ func (a *App) configureProjectFolder(raw string, enabled bool, workspace, autoTr
 			entry.AutoTranslate = auto
 			entry.TranslateBaseline = nil
 			if auto {
+				w.mu.Unlock()
 				entry.TranslateBaseline, err = a.walkFolder(path)
+				w.mu.Lock()
 				if err != nil {
 					return "", err
 				}
@@ -179,6 +183,8 @@ func (a *App) moveProjectCategories(source, target any) error {
 		return errors.New("Invalid category")
 	}
 	w := &a.watch
+	w.changeMu.Lock()
+	defer w.changeMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	roots := maps.Clone(w.roots)
@@ -217,7 +223,7 @@ func (a *App) shouldAutoTranslate(categories []string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, entry := range w.roots {
-		if entry.AutoTranslate && entry.Category != "" && slices.Contains(categories, entry.Category) {
+		if entry.AutoTranslate && entry.Category != "" && slices.ContainsFunc(categories, func(name string) bool { return strings.TrimSpace(name) == entry.Category }) {
 			return true
 		}
 	}
