@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -560,7 +561,7 @@ func Journal(ws *store.Workspace, s string) {
 // Merge replaces only unchanged source blocks. Reader annotations and overlays live
 // in reader.json and are never rewritten by model output.
 func Merge(ws *store.Workspace, data, baseline Object, pages []int, read bool) error {
-	return mergeWithPages(ws, data, baseline, pages, pages, read)
+	return mergeWithPages(ws, data, baseline, pages, pages, read, true)
 }
 
 // MergeBlocks applies CLI additions and completion independently from page replacement.
@@ -569,9 +570,9 @@ func MergeBlocks(ws *store.Workspace, data Object, done, replacePages []int, enO
 	if err != nil {
 		return err
 	}
-	return mergeWithPages(ws, data, baseline, done, replacePages, enOnly)
+	return mergeWithPages(ws, data, baseline, done, replacePages, enOnly, false)
 }
-func mergeWithPages(ws *store.Workspace, data, baseline Object, done, pages []int, read bool) error {
+func mergeWithPages(ws *store.Workspace, data, baseline Object, done, pages []int, read, checkBoundaries bool) error {
 	for _, x := range List(data["blocks"]) {
 		b := Obj(x)
 		if b["type"] == "code" || b["type"] == "listing" {
@@ -676,7 +677,7 @@ func mergeWithPages(ws *store.Workspace, data, baseline Object, done, pages []in
 		}
 		p["blocks"] = final
 		mergeExtras(p, data, baseline)
-		markPages(p, done, read)
+		markPages(p, done, read, checkBoundaries)
 		return nil
 	})
 }
@@ -710,9 +711,29 @@ func mergeExtras(p, data, baseline Object) {
 	}
 	p["meta"] = meta
 }
-func markPages(p Object, pages []int, read bool) {
+func markPages(p Object, pages []int, read, checkBoundaries bool) {
 	tr := Obj(p["translation"])
 	tr["done_pages"] = unique(append(ints(tr["done_pages"]), pages...))
+	if checkBoundaries && len(pages) > 0 {
+		saved := ints(tr["done_pages"])
+		pending := ints(tr["boundary_pending"])
+		starts := ints(tr["boundary_starts"])
+		for _, p := range pages {
+			for _, n := range []int{p, p + 1} {
+				if !contains(saved, n) || !contains(saved, n-1) {
+					continue
+				}
+				pending = append(pending, n)
+				if !contains(pages, n) || !contains(pages, n-1) {
+					starts = append(starts, n)
+				} else {
+					starts = slices.DeleteFunc(starts, func(v int) bool { return v == n })
+				}
+			}
+		}
+		tr["boundary_pending"] = unique(pending)
+		tr["boundary_starts"] = unique(starts)
+	}
 	en := ints(tr["en_pages"])
 	if read {
 		en = unique(append(en, pages...))
@@ -882,7 +903,7 @@ func fillPages(ws *store.Workspace, data, baseline, todo Object, pages []int, se
 			return err
 		}
 		mergeExtras(p, data, baseline)
-		markPages(p, complete, false)
+		markPages(p, complete, false, false)
 		return nil
 	})
 	if err != nil {

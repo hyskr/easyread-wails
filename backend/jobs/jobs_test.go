@@ -244,3 +244,55 @@ func TestExplicitPagesRestartSkipsCommittedCheckpoint(t *testing.T) {
 		t.Fatal(calls.Load())
 	}
 }
+
+func TestBoundaryRetryDoesNotRerunPageBody(t *testing.T) {
+	lib, w, cfg := fixture(t, 2)
+	left := "The previous experiment ended before the weekend."
+	missing := "The missing sentence starts on this page."
+	right := "The samples were transferred to another lab."
+	if err := os.MkdirAll(filepath.Join(w.Root, "extract"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i, text := range []string{left, missing + "\n" + right} {
+		if err := os.WriteFile(filepath.Join(w.Root, "extract", fmt.Sprintf("page-%03d.txt", i+1)), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Update("paper", func(p Object) error {
+		p["translation"] = Object{"done_pages": []int{1, 2}, "boundary_pending": []int{2}, "gaps_checked": true}
+		p["blocks"] = []any{Object{"id": "a", "type": "para", "page": 1, "en": left, "zh": "前文。"}, Object{"id": "b", "type": "para", "page": 2, "en": right, "zh": "后文。"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.Write("job", Object{"translation_extra": "Keep symbols"})
+	old := tr.Run
+	defer func() { tr.Run = old }()
+	var calls atomic.Int32
+	tr.Run = func(_ context.Context, _ Object, prompt, _ string, _ []string) (string, Object, error) {
+		if !strings.Contains(prompt, missing) || !strings.Contains(prompt, "Keep symbols") || strings.Contains(prompt, "PAGE 2 =====") {
+			t.Error(prompt)
+		}
+		if calls.Add(1) == 1 {
+			return "", nil, errors.New("usage limit")
+		}
+		return `{"zh":"补译。"}`, nil, nil
+	}
+	m := New(lib, cfg)
+	defer m.Close()
+	for i, mode := range []string{"boundaries", "failed"} {
+		_, err := m.Enqueue(w, Object{mode: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"partial", "done"}[i]
+		j := waitState(t, w, want)
+		summary, err := lib.Summary(w)
+		if err != nil || fmt.Sprint(j["sentence_pages"]) != "[2]" || tr.Num(summary["pending_boundaries"]) != 1-i || len(pageInts(tr.Obj(summary["job"])["boundary_failed"])) != 1-i {
+			t.Fatal(j, summary, err)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal(calls.Load())
+	}
+}

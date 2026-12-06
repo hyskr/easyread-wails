@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -181,6 +182,8 @@ func (m *Manager) Enqueue(ws *store.Workspace, body Object) (Object, error) {
 	}
 	pending := last["state"] == "confirm"
 	retry := tr.Bool(body["failed"])
+	boundaries := tr.Bool(body["boundaries"])
+	sentencePages := []int{}
 	scope := tr.Str(body["scope"])
 	read := tr.Bool(body["read"])
 	model := tr.Str(body["model"])
@@ -188,7 +191,7 @@ func (m *Manager) Enqueue(ws *store.Workspace, body Object) (Object, error) {
 	extra := body["translation_extra"]
 	if extra == nil {
 		extra = ""
-		if pending || retry {
+		if pending || retry || boundaries {
 			if last["translation_extra"] != nil {
 				extra = last["translation_extra"]
 			}
@@ -230,7 +233,17 @@ func (m *Manager) Enqueue(ws *store.Workspace, body Object) (Object, error) {
 			}
 		}
 	}
-	if retry {
+	if boundaries {
+		paper, err := ws.Load("paper")
+		if err != nil {
+			return nil, err
+		}
+		sentencePages = pageInts(tr.Obj(paper["translation"])["boundary_pending"])
+		sort.Ints(sentencePages)
+		pages = sentencePages
+		read, model, target = tr.Bool(last["read"]), tr.Str(last["model"]), tr.Str(last["target"])
+	} else if retry {
+		sentencePages = pageInts(last["boundary_failed"])
 		pages = []int{}
 		for k := range tr.Obj(last["failed"]) {
 			n, e := strconv.Atoi(k)
@@ -239,9 +252,7 @@ func (m *Manager) Enqueue(ws *store.Workspace, body Object) (Object, error) {
 			}
 		}
 		sort.Ints(pages)
-		if len(pages) == 0 {
-			pages = nil
-		}
+
 		read = tr.Bool(last["read"])
 		model = tr.Str(last["model"])
 		target = tr.Str(last["target"])
@@ -284,7 +295,7 @@ func (m *Manager) Enqueue(ws *store.Workspace, body Object) (Object, error) {
 	if pages != nil {
 		planned = pages
 	}
-	j := Object{"type": kind, "state": "queued", "message": "Queued", "pages": planned, "scope": scope, "translate": doTranslate, "read": read, "model": model, "confirmed": body["confirmed"] == true, "target": target, "cap_check": capCheck, "translation_extra": extraText, "done": 0, "total": 0, "error": "", "failed": Object{}, "usage": Object{}, "completed_pages": []int{}}
+	j := Object{"type": kind, "state": "queued", "message": "Queued", "pages": planned, "scope": scope, "translate": doTranslate, "read": read, "model": model, "confirmed": body["confirmed"] == true, "target": target, "cap_check": capCheck, "translation_extra": extraText, "done": 0, "total": 0, "error": "", "failed": Object{}, "usage": Object{}, "completed_pages": []int{}, "sentence_pages": sentencePages, "boundary_failed": []int{}}
 	e = ws.Update("job", func(old Object) error {
 		for k, v := range j {
 			old[k] = v
@@ -579,6 +590,8 @@ func (m *Manager) run(ctx context.Context, ws *store.Workspace, j Object) error 
 			return fmt.Errorf("page %d exceeds document length %d", n, total)
 		}
 	}
+	// A resumed explicit job may have checkpointed every body before checking its openings.
+	wanted := append(append([]int{}, pages...), pageInts(j["completed_pages"])...)
 	if !planned || tr.Bool(j["cap_check"]) {
 		tl := tr.Obj(p["translation"])
 		done, en := pageInts(tl["done_pages"]), pageInts(tl["en_pages"])
@@ -590,7 +603,21 @@ func (m *Manager) run(ctx context.Context, ws *store.Workspace, j Object) error 
 		}
 		pages = keep
 	}
-	if len(pages) == 0 {
+	sentenceOnly := pageInts(j["sentence_pages"])
+	keep := []int{}
+	for _, n := range pages {
+		if !has(sentenceOnly, n) {
+			keep = append(keep, n)
+		}
+	}
+	pages = keep
+	repair := []int{}
+	for _, n := range pageInts(tr.Obj(p["translation"])["boundary_pending"]) {
+		if has(sentenceOnly, n) || (has(wanted, n) || has(wanted, n-1)) && !has(pages, n) && !has(pages, n-1) {
+			repair = append(repair, n)
+		}
+	}
+	if len(pages) == 0 && len(repair) == 0 {
 		return m.write(ws, Object{"state": "done", "message": "Selected pages already complete", "done": 0, "total": 0})
 	}
 	cap := 60
@@ -616,7 +643,7 @@ func (m *Manager) run(ctx context.Context, ws *store.Workspace, j Object) error 
 	}
 	usage := Object{}
 	var writeErr error
-	failed, e := tr.Pages(ctx, ws, cfg, pages, read, func(done, total int, msg string, u Object) {
+	failed, boundaryFailed, e := tr.PagesWithRepair(ctx, ws, cfg, pages, repair, read, func(done, total int, msg string, u Object) {
 		if u != nil {
 			mergeUsage(usage, u)
 		}
@@ -636,9 +663,11 @@ func (m *Manager) run(ctx context.Context, ws *store.Workspace, j Object) error 
 	if writeErr != nil {
 		return writeErr
 	}
-	_ = pdf.RefreshLayout(ctx, ws)
-	_ = tr.ReorderFloats(ws)
-	if !read && tr.Bool(tr.Obj(cfg["figure_images"])["enabled"]) && cfg["translate_figure_text"] != false && ctx.Err() == nil {
+	if len(pages) > 0 {
+		_ = pdf.RefreshLayout(ctx, ws)
+		_ = tr.ReorderFloats(ws)
+	}
+	if len(pages) > 0 && !read && tr.Bool(tr.Obj(cfg["figure_images"])["enabled"]) && cfg["translate_figure_text"] != false && ctx.Err() == nil {
 		paper, loadErr := ws.Load("paper")
 		if loadErr == nil {
 			ids := []string{}
@@ -662,7 +691,7 @@ func (m *Manager) run(ctx context.Context, ws *store.Workspace, j Object) error 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !read && len(pages) > len(failed) {
+	if !read && len(pages) > len(failed)-len(boundaryFailed) {
 		prefs, _ := m.cfg.Prefs()
 		if tr.Obj(tr.Obj(prefs["ui"])["features"])["category_suggestions"] == true {
 			if _, err := chat.SuggestCategories(ctx, m.lib, ws, cfg, true, prefs, func(extra Object) {
@@ -683,15 +712,29 @@ func (m *Manager) run(ctx context.Context, ws *store.Workspace, j Object) error 
 	if read {
 		msg = "Source text organized"
 	}
+	if len(repair) > 0 && len(pages) == 0 {
+		msg = "跨页句已核对"
+	}
 	if len(failed) > 0 {
 		state = "partial"
-		msg = fmt.Sprintf("%d pages failed; completed pages retained", len(failed))
+		var messages []string
+		if n := len(failed) - len(boundaryFailed); n > 0 {
+			verb := "页没译成功"
+			if read {
+				verb = "页没整理成功"
+			}
+			messages = append(messages, fmt.Sprintf("%d %s", n, verb))
+		}
+		if n := len(boundaryFailed); n > 0 {
+			messages = append(messages, fmt.Sprintf("%d 处跨页句待补", n))
+		}
+		msg = strings.Join(messages, "、")
 		for _, v := range failed {
 			first = tr.Str(v)
 			break
 		}
 	}
-	return m.write(ws, Object{"state": state, "failed": failed, "error": first, "message": msg, "done": len(pages), "total": len(pages)})
+	return m.write(ws, Object{"state": state, "boundary_failed": boundaryFailed, "failed": failed, "error": first, "message": msg, "done": len(pages), "total": len(pages)})
 }
 func mergeUsage(dst, src Object) {
 	for k, v := range src {

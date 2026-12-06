@@ -10,6 +10,7 @@ import (
 	"github.com/hyskr/easyread/backend/store"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -154,19 +155,22 @@ func Missing(ws *store.Workspace, pages []int, data Object) []int {
 // Pages partitions contiguous pages into bounded lanes. A lane preserves document
 // order; merge transactions serialize cross-lane glossary and ID resolution.
 func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, read bool, report func(int, int, string, Object)) (map[string]any, error) {
+	failed, _, err := PagesWithRepair(ctx, ws, cfg, pages, nil, read, report)
+	return failed, err
+}
+func PagesWithRepair(ctx context.Context, ws *store.Workspace, cfg Object, pages, repairOnly []int, read bool, report func(int, int, string, Object)) (Object, []int, error) {
 	paper, err := ws.Load("paper")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if Obj(paper["meta"])["source_type"] == "web" {
-		return webPages(ctx, ws, cfg, pages, read, report)
+		failed, err := webPages(ctx, ws, cfg, pages, read, report)
+		return failed, []int{}, err
 	}
 	failed := Object{}
-	if len(pages) == 0 {
-		return failed, nil
-	}
+
 	if ctx.Err() != nil {
-		return failed, ctx.Err()
+		return failed, nil, ctx.Err()
 	}
 	blank := []int{}
 	todoPages := []int{}
@@ -181,8 +185,8 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 		todoPages = append(todoPages, n)
 	}
 	if len(blank) > 0 {
-		if e := ws.Update("paper", func(p Object) error { markPages(p, blank, false); return nil }); e != nil {
-			return failed, e
+		if e := ws.Update("paper", func(p Object) error { markPages(p, blank, false, false); return nil }); e != nil {
+			return failed, nil, e
 		}
 		markJobCompleted(ws, blank)
 		originalReport := report
@@ -190,8 +194,11 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 	}
 	pages = todoPages
 	if len(pages) == 0 {
-		report(0, 0, "Blank pages complete", nil)
-		return failed, nil
+		if len(repairOnly) > 0 {
+			return settlePages(ctx, ws, cfg, repairOnly, "", func(u Object) { report(0, len(repairOnly), "Checking cross-page sentences", u) })
+		}
+		report(0, 0, "Selected pages complete", nil)
+		return failed, []int{}, nil
 	}
 	if !read {
 		if e := ws.Update("paper", func(p Object) error {
@@ -209,12 +216,12 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 			p["meta"] = m
 			return nil
 		}); e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 	}
 	paper, e := ws.Load("paper")
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	en := []int{}
 	if !read {
@@ -289,13 +296,13 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 				todo := append([]int{}, batch...)
 				var err error
 				stageSingle := false
-				correction := ""
+
 				for attempt := 0; attempt < 2; attempt++ {
 					if ctx.Err() != nil {
 						return
 					}
-					options := Object{"skip_head": skip, "front": batchIndex == 0 && batch[0] > 1, "wait": wait, "next_owner": owner, "correction": correction}
-					if attempt > 0 && correction == "" {
+					options := Object{"skip_head": skip, "front": batchIndex == 0 && batch[0] > 1, "wait": wait, "next_owner": owner}
+					if attempt > 0 {
 						options["skip_head"] = false
 					}
 					usage := func(u Object) {
@@ -328,12 +335,6 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 						}
 						break
 					}
-					var boundary *BoundaryMismatch
-					if errors.As(err, &boundary) {
-						correction = boundary.Correction
-						Journal(ws, fmt.Sprintf("Pages %v attempt %d: %v", todo, attempt+1, err))
-						continue
-					}
 					var missing *MissingPages
 					if errors.As(err, &missing) {
 						mu.Lock()
@@ -362,8 +363,7 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 						break
 					}
 					Journal(ws, fmt.Sprintf("Pages %v attempt %d: %v", todo, attempt+1, err))
-					s := strings.ToLower(err.Error())
-					if strings.Contains(s, "insufficient_quota") || strings.Contains(s, "insufficient balance") || strings.Contains(s, "usage limit") || strings.Contains(s, "session limit") || strings.Contains(s, "401") || strings.Contains(s, "402") {
+					if engines.CannotContinue(err.Error()) {
 						mu.Lock()
 						quota = err.Error()
 						mu.Unlock()
@@ -384,13 +384,13 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 	}
 	wg.Wait()
 	if ctx.Err() != nil {
-		return failed, ctx.Err()
+		return failed, nil, ctx.Err()
 	}
 	sort.Slice(later, func(i, j int) bool { return later[i].pages[0] < later[j].pages[0] })
 	for _, item := range later {
 		var err error
 		if ContinuationCovered(ctx, ws, item.pages, read) {
-			err = ws.Update("paper", func(p Object) error { markPages(p, item.pages, read); return nil })
+			err = ws.Update("paper", func(p Object) error { markPages(p, item.pages, read, false); return nil })
 		} else if !item.fill && quota == "" {
 			err = oneBatch(ctx, ws, cfg, item.pages, read, Object{}, func(u Object) { report(done, len(pages), "Checking continuation", u) })
 		} else {
@@ -405,10 +405,26 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 			}
 		}
 	}
-	if !read && quota == "" && len(lanes) > 0 && len(Batches(pages, size, en)) > 1 {
+	edges := append([]int{}, repairOnly...)
+	for _, n := range pages {
+		if failed[strconv.Itoa(n)] == nil {
+			edges = append(edges, n, n+1)
+		}
+	}
+	edges = slices.DeleteFunc(edges, func(n int) bool { return failed[strconv.Itoa(n)] != nil || failed[strconv.Itoa(n-1)] != nil })
+	boundaryErrors, boundaryFailed, err := settlePages(ctx, ws, cfg, edges, quota, func(u Object) { report(done, len(pages), "Checking cross-page sentences", u) })
+	if err != nil {
+		return failed, boundaryFailed, err
+	}
+	blocked := quota != ""
+	for k, msg := range boundaryErrors {
+		failed[k] = msg
+		blocked = blocked || engines.CannotContinue(Str(msg))
+	}
+	if !read && !blocked && len(lanes) > 0 && len(Batches(pages, size, en)) > 1 {
 		successful := []int{}
 		for _, n := range pages {
-			if failed[strconv.Itoa(n)] == nil {
+			if failed[strconv.Itoa(n)] == nil || contains(boundaryFailed, n) {
 				successful = append(successful, n)
 			}
 		}
@@ -419,7 +435,18 @@ func Pages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int, re
 			}
 		}
 	}
-	return failed, nil
+	return failed, boundaryFailed, nil
+}
+
+func settlePages(ctx context.Context, ws *store.Workspace, cfg Object, edges []int, quota string, usage func(Object)) (Object, []int, error) {
+	failed, err := SettleBoundaries(ctx, ws, cfg, edges, quota, usage)
+	pages := []int{}
+	for key := range failed {
+		page, _ := strconv.Atoi(key)
+		pages = append(pages, page)
+	}
+	sort.Ints(pages)
+	return failed, pages, err
 }
 func onePage(ctx context.Context, ws *store.Workspace, cfg Object, n int, read bool, usage func(Object)) error {
 	return oneBatch(ctx, ws, cfg, []int{n}, read, Object{}, usage)
@@ -475,7 +502,7 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 			prompt = FrontContext(ws.Root, pages[0]) + prompt
 		}
 		if _, continued := seams[pages[0]]; !continued && Bool(options["skip_head"]) {
-			prompt += "\nThe preceding page is being processed concurrently. Its final paragraph owns the continuation at the top of this batch: skip only that incomplete leading continuation, preserving all new paragraphs, footnotes, equations, tables and figures."
+			prompt += "\nThe preceding page is being processed concurrently. Skip only the remainder of the sentence that began on that page, up to its first sentence stop. Keep each new complete sentence starting here, even within the same paragraph, and all footnotes, equations, tables and figures."
 		}
 		next := pages[len(pages)-1] + 1
 		if text := sourceText(ws.Root, next); text != "" && !startsWithContinuedTable(text) {
@@ -483,12 +510,12 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 			if !Bool(options["next_owner"]) && len(r) > 1500 {
 				r = r[:1500]
 			}
-			prompt += fmt.Sprintf("\nNEXT PAGE %d CONTEXT ONLY: use solely to finish the last paragraph started in the requested pages. Assign that paragraph to its starting page, and do not output unrelated content from this context.\n%s", next, string(r))
+			prompt += fmt.Sprintf("\nNEXT PAGE %d CONTEXT ONLY: use solely to finish an incomplete sentence from the last requested page. Stop at its first sentence ending. Leave every sentence beginning on the next page there.\n%s", next, string(r))
 		}
 		prev := previousParagraph(paper, pages[0])
 		if prev != nil {
 			raw, _ := json.Marshal(prev)
-			prompt += "\nPrevious adjacent paragraph already saved (context only, never repeat it):\n" + string(raw)
+			prompt += "\nPrevious adjacent paragraph already saved. Skip only the text it already contains. Preserve every subsequent sentence in full:\n" + string(raw)
 		}
 		for _, page := range pages {
 			if seam, ok := seams[page]; ok {
@@ -502,9 +529,7 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 				prompt += fmt.Sprintf("\nPage %d table %s: the last row ends on this physical page. Preserve these cells; never append the next page's opening: %s", page, seam.number, encoded)
 			}
 		}
-		if correction := Str(options["correction"]); correction != "" {
-			prompt += "\nWhen retrying this batch, follow these page-verified sentence ownership instructions with higher priority than the general page-opening rule above:\n" + correction
-		}
+
 	}
 	raw, u, e := Run(ctx, cfg, prompt, ws.Root, images)
 	if u != nil {
@@ -552,7 +577,7 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 			if !ContinuationCovered(ctx, ws, empty, false) {
 				return &emptyBatch{empty}
 			}
-			if e = ws.Update("paper", func(p Object) error { markPages(p, empty, false); return nil }); e != nil {
+			if e = ws.Update("paper", func(p Object) error { markPages(p, empty, false, false); return nil }); e != nil {
 				return e
 			}
 		}
@@ -580,18 +605,9 @@ func oneBatch(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 	}
 	if len(List(data["blocks"])) == 0 && len(List(data["references"])) == 0 {
 		if ContinuationCovered(ctx, ws, pages, read) {
-			return ws.Update("paper", func(p Object) error { markPages(p, pages, read); return nil })
+			return ws.Update("paper", func(p Object) error { markPages(p, pages, read, false); return nil })
 		}
 		return &emptyBatch{pages}
-	}
-	if e = checkPageBoundary(ws, paper, pages, List(data["blocks"])); e != nil {
-		return e
-	}
-	if gap := missingContinuation(ws, paper, pages, List(data["blocks"])); gap > 0 {
-		return fmt.Errorf("model omitted cross-page continuation before heading on page %d", gap)
-	}
-	if misplaced := displacedHeading(ws, pages, List(data["blocks"])); misplaced > 0 {
-		return fmt.Errorf("model displaced heading/body structure on page %d", misplaced)
 	}
 	missing := Missing(ws, pages, data)
 	keep := []int{}

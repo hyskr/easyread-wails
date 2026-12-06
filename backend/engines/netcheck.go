@@ -128,6 +128,12 @@ func Offline(message string) bool {
 	}
 	return false
 }
+
+var accountLimit = regexp.MustCompile(`(?i)session limit|usage limit|rate limit|insufficient_quota|余额不足|额度|接口返回 40[12]|insufficient balance|API (?:returned|HTTP) 40[12]\b`)
+
+func CannotContinue(message string) bool {
+	return Offline(message) || accountLimit.MatchString(message)
+}
 func ExplainNetwork(cfg Object, message string) string {
 	t := NetworkTarget(cfg)
 	if t == nil || Offline(message) {

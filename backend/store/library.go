@@ -206,6 +206,7 @@ func (l *Library) Summary(w *Workspace) (Object, error) {
 	out["url"] = sourceLink(meta)
 	out["pages"] = get(meta, "page_count", 0)
 	out["done_pages"] = len(array(tr["done_pages"]))
+	out["pending_boundaries"] = len(array(tr["boundary_pending"]))
 	out["en_pages"] = len(array(tr["en_pages"]))
 	out["todo"] = todo(number(meta["page_count"]), tr)
 	abstract := ""
@@ -260,7 +261,7 @@ func (l *Library) Summary(w *Workspace) (Object, error) {
 	out["job"] = nil
 	if len(j) > 0 {
 		summary := Object{}
-		for _, k := range []string{"type", "state", "message", "done", "total", "updated", "error", "failed", "scope", "read", "model", "target", "pages", "cap_check", "page_cap", "usage", "usage_total"} {
+		for _, k := range []string{"type", "state", "message", "done", "total", "updated", "error", "failed", "boundary_failed", "scope", "read", "model", "target", "pages", "cap_check", "page_cap", "usage", "usage_total"} {
 			summary[k] = j[k]
 		}
 		out["job"] = summary

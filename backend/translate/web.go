@@ -86,7 +86,7 @@ func webPages(ctx context.Context, ws *store.Workspace, cfg Object, pages []int,
 						b["zh"] = text.String()
 					}
 				}
-				markPages(p, []int{page}, false)
+				markPages(p, []int{page}, false, false)
 				Obj(p["translation"])["gaps_checked"] = true
 				return nil
 			})

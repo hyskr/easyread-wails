@@ -1,11 +1,9 @@
 package translate
 
 import (
-	"encoding/json"
-	"fmt"
+	"maps"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -15,44 +13,15 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// BoundaryMismatch reports a duplicated or dropped sentence across a page break so a batch retry can resolve ownership.
-type BoundaryMismatch struct {
-	Page       int
-	Correction string
-}
-
-func (e *BoundaryMismatch) Error() string {
-	return fmt.Sprintf("page %d opening text omitted or duplicated", e.Page)
-}
-
 var (
 	markdownLinkTextRE      = regexp.MustCompile(`\[((?:\\.|[^\]\\\n])*)\]\([^)\s]*\)`)
-	boundaryCaptionPrefixRE = regexp.MustCompile(`(?i)^(?:Fig(?:ure)?\.?|Table|Algorithm)\s+\d`)
+	boundaryCaptionPrefixRE = regexp.MustCompile(`(?i)^(?:Fig(?:ure)?\.?|Table|Algorithm)\s+(?:\d|[IVXLCDM]+\b)`)
 	boundarySkipSyntaxRE    = regexp.MustCompile(`[\[\]{}=$\\|]`)
-	boundaryHeadingRE       = regexp.MustCompile(`(?m)^(?:[IVXLCDM]+\s*[-–—]\s*|\d+(?:\.\d+)*\.?\s+)[A-Z]`)
-	continuationWordRE      = regexp.MustCompile(`\b(?:because|although|that|which|whose|whereas|and|or|the)$`)
-	openingContRE           = regexp.MustCompile(`^[a-z][a-z']*(?:\s+[A-Za-z]+){5}\b`)
+	boundaryHeadingRE       = regexp.MustCompile(`(?m)^(?:([IVXLCDM]+\s*[-–—]\s*|\d+(?:\.\d+)*\.?\s+)|(?:[A-Z]|[IVXLCDM]+)\.\s+)[A-Z]`)
 	displacedSectionRE      = regexp.MustCompile(`(?:^|\n)[IVXLCDM]{1,7}\s+[-–—]\s+([A-Z][^\n]{8,150}(?:\n[^\n]{1,80})?)\z`)
 	paraSplitRE             = regexp.MustCompile(`\n[ \t]*\n+`)
 	standaloneSentenceRE    = regexp.MustCompile(`^[A-Z][\w'’ -]{4,70}[.!?]$`)
 )
-
-func blockEnglish(b Object) string {
-	var text string
-	switch Str(b["type"]) {
-	case "list":
-		parts := make([]string, 0, len(List(b["items"])))
-		for _, it := range List(b["items"]) {
-			parts = append(parts, Str(Obj(it)["en"]))
-		}
-		text = strings.Join(parts, " ")
-	case "table", "figure":
-		text = Str(b["caption_en"])
-	default:
-		text = Str(b["en"])
-	}
-	return markdownLinkTextRE.ReplaceAllString(text, "$1")
-}
 
 func compactBoundary(text string) string {
 	folded := cases.Fold().String(norm.NFKC.String(text))
@@ -93,10 +62,17 @@ func firstRunes(s string, n int) string {
 	return string(r[:n])
 }
 
-func openingPhrases(source string) []string {
+var listMarker = regexp.MustCompile(`^(?:[A-Za-z]|\d{1,3}|[IVXLCDM]+)[.)]\s+`)
+
+func openingPhrases(source string, start, end int, boundaries map[int]bool, listed, shortTail bool) []string {
 	lines := []string{}
 	length := 0
-	for _, raw := range strings.Split(source, "\n") {
+	offset := start
+	for _, raw := range strings.SplitAfter(source[start:end], "\n") {
+		if boundaries[strings.LastIndex(source[:offset], "\n")+1] {
+			break
+		}
+		offset += len(raw)
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -107,11 +83,14 @@ func openingPhrases(source string) []string {
 				break
 			}
 		}
+		if listed {
+			line = listMarker.ReplaceAllString(line, "")
+		}
 		firstRune, _ := utf8.DecodeRuneInString(line)
 		if !unicode.IsLetter(firstRune) || boundaryCaptionPrefixRE.MatchString(line) {
 			break
 		}
-		if len(strings.Fields(line)) < 5 {
+		if !shortTail && len(strings.Fields(line)) < 5 {
 			lastRune, _ := utf8.DecodeLastRuneInString(line)
 			if !strings.ContainsRune(".!?:,-", lastRune) {
 				break
@@ -127,7 +106,7 @@ func openingPhrases(source string) []string {
 	runes := []rune(text)
 	cuts := append(englishSentenceCuts(text), len(runes))
 	out := []string{}
-	start := 0
+	start = 0
 	for _, end := range cuts {
 		phrase := strings.TrimSpace(string(runes[start:end]))
 		start = end
@@ -135,7 +114,7 @@ func openingPhrases(source string) []string {
 		if !(strings.HasSuffix(trimmed, ".") || strings.HasSuffix(trimmed, "!") || strings.HasSuffix(trimmed, "?")) {
 			continue
 		}
-		if len(strings.Fields(phrase)) < 5 || len([]rune(phrase)) > 600 || boundarySkipSyntaxRE.MatchString(phrase) {
+		if !shortTail && len(strings.Fields(phrase)) < 5 || len([]rune(phrase)) > 600 || boundarySkipSyntaxRE.MatchString(phrase) {
 			continue
 		}
 		out = append(out, phrase)
@@ -143,294 +122,7 @@ func openingPhrases(source string) []string {
 	return out
 }
 
-func splitParagraphsOnBoundary(text string) []string {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return nil
-	}
-	parts := []string{}
-	start := 0
-	for i := 0; i < len(text); i++ {
-		if text[i] != '\n' {
-			continue
-		}
-		left := strings.TrimRightFunc(text[:i], unicode.IsSpace)
-		right := strings.TrimLeftFunc(text[i+1:], unicode.IsSpace)
-		if left == "" || right == "" {
-			continue
-		}
-		lastLeft := left[len(left)-1]
-		firstRight := right[0]
-		if (lastLeft == '.' || lastLeft == '!' || lastLeft == '?') && firstRight >= 'A' && firstRight <= 'Z' {
-			parts = append(parts, text[start:i])
-			start = i + 1
-		}
-	}
-	parts = append(parts, text[start:])
-	return parts
-}
-
-func beforeHeadingPhrases(source string) []string {
-	prefix := firstRunes(source, 2000)
-	loc := boundaryHeadingRE.FindStringIndex(prefix)
-	if loc == nil {
-		return nil
-	}
-	paragraphs := splitParagraphsOnBoundary(prefix[:loc[0]])
-	if len(paragraphs) <= 1 {
-		return nil
-	}
-	out := []string{}
-	for _, p := range paragraphs[1:] {
-		out = append(out, openingPhrases(p)...)
-	}
-	return out
-}
-
-func boundarySource(root string, page int) string {
-	raw := strings.TrimSpace(sourceText(root, page))
-	if raw == "" {
-		return ""
-	}
-	lines := strings.Split(raw, "\n")
-	if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == strconv.Itoa(page) {
-		lines = lines[:len(lines)-1]
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
-}
-
-func checkPageBoundary(ws *store.Workspace, paper Object, batch []int, blocks []any) error {
-	neighbors := map[int]bool{}
-	for _, p := range batch {
-		neighbors[p-1] = true
-		neighbors[p+1] = true
-	}
-	for _, p := range batch {
-		delete(neighbors, p)
-	}
-	byPage := map[int][]Object{}
-	for _, raw := range List(paper["blocks"]) {
-		b := Obj(raw)
-		p := Num(b["page"])
-		if neighbors[p] {
-			byPage[p] = append(byPage[p], b)
-		}
-	}
-	inBatch := map[int]bool{}
-	for _, p := range batch {
-		inBatch[p] = true
-	}
-	for _, raw := range blocks {
-		b := Obj(raw)
-		p := Num(b["page"])
-		if inBatch[p] {
-			byPage[p] = append(byPage[p], b)
-		}
-	}
-
-	sources := map[int]string{}
-	src := func(page int) string {
-		if s, ok := sources[page]; ok {
-			return s
-		}
-		s := boundarySource(ws.Root, page)
-		sources[page] = s
-		return s
-	}
-
-	candidatesMap := map[int]bool{}
-	for _, p := range batch {
-		candidatesMap[p] = true
-		candidatesMap[p+1] = true
-	}
-	candidates := make([]int, 0, len(candidatesMap))
-	for p := range candidatesMap {
-		candidates = append(candidates, p)
-	}
-	sort.Ints(candidates)
-
-	for _, page := range candidates {
-		if page <= 1 || len(byPage[page]) == 0 {
-			continue
-		}
-		leftSrc, rightSrc := src(page-1), src(page)
-		if leftSrc == "" || rightSrc == "" {
-			continue
-		}
-		previous := byPage[page-1]
-		leftParts := make([]string, 0, len(previous))
-		for _, b := range previous {
-			leftParts = append(leftParts, blockEnglish(b))
-		}
-		rightParts := make([]string, 0, len(byPage[page]))
-		for _, b := range byPage[page] {
-			rightParts = append(rightParts, blockEnglish(b))
-		}
-		left := compactBoundary(strings.Join(leftParts, " "))
-		right := compactBoundary(strings.Join(rightParts, " "))
-		printedLeft, printedRight := compactBoundary(leftSrc), compactBoundary(rightSrc)
-
-		var last Object
-		for i := len(previous) - 1; i >= 0; i-- {
-			if Str(previous[i]["role"]) == "" {
-				last = previous[i]
-				break
-			}
-		}
-		tail := lastRunes(printedLeft, 24)
-		firstRightRune, _ := utf8.DecodeRuneInString(rightSrc)
-		standalone := (strings.HasSuffix(leftSrc, ".") || strings.HasSuffix(leftSrc, "!") || strings.HasSuffix(leftSrc, "?")) && unicode.IsUpper(firstRightRune)
-		if len(previous) > 0 {
-			if last == nil || Str(last["type"]) != "para" || len([]rune(tail)) < 12 || !strings.Contains(compactBoundary(blockEnglish(last)), tail) {
-				continue
-			}
-		} else if !(inBatch[page] && right != "" && strings.Contains(printedRight, firstRunes(right, 24))) {
-			continue
-		}
-
-		type phraseEntry struct {
-			phrase       string
-			newParagraph bool
-		}
-		entries := []phraseEntry{}
-		indexOf := map[string]int{}
-		addPhrase := func(phrase string, newPara bool) {
-			if idx, ok := indexOf[phrase]; ok {
-				entries[idx].newParagraph = newPara
-				return
-			}
-			indexOf[phrase] = len(entries)
-			entries = append(entries, phraseEntry{phrase: phrase, newParagraph: newPara})
-		}
-		for _, p := range openingPhrases(rightSrc) {
-			addPhrase(p, standalone)
-		}
-		for _, p := range beforeHeadingPhrases(rightSrc) {
-			addPhrase(p, true)
-		}
-
-		instructions := []string{}
-		for _, entry := range entries {
-			if len(previous) == 0 && !entry.newParagraph {
-				continue // A continuation can still be supplied by the other worker.
-			}
-			key := compactBoundary(entry.phrase)
-			if key == "" || strings.Count(printedRight, key) != 1 || strings.Contains(printedLeft, key) {
-				continue
-			}
-			copies := strings.Count(left+right, key)
-			if copies == 1 {
-				continue
-			}
-			// Never ask a retry of the previous page to absorb a new paragraph starting on the next page.
-			if copies == 0 && !inBatch[page] && entry.newParagraph {
-				continue
-			}
-			saved := ""
-			if !inBatch[page-1] {
-				saved += left
-			}
-			if !inBatch[page] {
-				saved += right
-			}
-			currentSide := left
-			if inBatch[page] {
-				currentSide = right
-			}
-			if saved != "" && strings.Contains(saved, key) && !strings.Contains(currentSide, key) {
-				continue // Both duplicates exist in stored data outside this batch.
-			}
-			action := "preserve it once completely in both original and translation"
-			if saved != "" && strings.Contains(saved, key) {
-				action = "omit it in this batch because an adjacent saved page already contains it"
-			}
-			instructions = append(instructions, fmt.Sprintf("Page %d opening %q: %s. Keep all other body text normally.", page, entry.phrase, action))
-		}
-		if len(instructions) > 0 {
-			return &BoundaryMismatch{Page: page, Correction: strings.Join(instructions, "\n")}
-		}
-	}
-	return nil
-}
-
-func missingContinuation(ws *store.Workspace, paper Object, batch []int, blocks []any) int {
-	if len(batch) == 0 {
-		return 0
-	}
-	neighbors := map[int]bool{batch[0] - 1: true, batch[len(batch)-1] + 1: true}
-	inBatch := map[int]bool{}
-	for _, p := range batch {
-		inBatch[p] = true
-		delete(neighbors, p)
-	}
-	byPage := map[int][]Object{}
-	for _, raw := range List(paper["blocks"]) {
-		b := Obj(raw)
-		p := Num(b["page"])
-		if neighbors[p] {
-			byPage[p] = append(byPage[p], b)
-		}
-	}
-	for _, raw := range blocks {
-		b := Obj(raw)
-		p := Num(b["page"])
-		if inBatch[p] {
-			byPage[p] = append(byPage[p], b)
-		}
-	}
-	pages := make([]int, 0, len(byPage))
-	for p := range byPage {
-		pages = append(pages, p)
-	}
-	sort.Ints(pages)
-	for _, n := range pages {
-		prevBlocks := byPage[n-1]
-		currBlocks := byPage[n]
-		if len(prevBlocks) == 0 || len(currBlocks) == 0 {
-			continue
-		}
-		last := prevBlocks[len(prevBlocks)-1]
-		first := currBlocks[0]
-		if Str(last["type"]) != "para" || Str(last["role"]) != "" || Str(first["type"]) != "heading" {
-			continue
-		}
-		end := strings.TrimRightFunc(Str(last["en"]), unicode.IsSpace)
-		if !continuationWordRE.MatchString(end) {
-			continue
-		}
-		tail := asciiLetters(end)
-		if len(tail) > 48 {
-			tail = tail[len(tail)-48:]
-		}
-		if len(tail) < 20 || !strings.HasSuffix(asciiLetters(sourceText(ws.Root, n-1)), tail) {
-			continue
-		}
-		src := strings.TrimLeftFunc(sourceText(ws.Root, n), unicode.IsSpace)
-		loc := openingContRE.FindStringIndex(src)
-		heading := asciiLetters(Str(first["en"]))
-		if loc == nil || heading == "" || !strings.Contains(asciiLetters(src[loc[1]:]), heading) {
-			continue
-		}
-		probe := asciiLetters(src[loc[0]:loc[1]])
-		if probe == "" {
-			continue
-		}
-		found := false
-		for _, b := range append(append([]Object{}, prevBlocks...), currBlocks...) {
-			raw, _ := json.Marshal(b)
-			if strings.Contains(asciiLetters(string(raw)), probe) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return n
-		}
-	}
-	return 0
-}
-
-func displacedHeading(ws *store.Workspace, batch []int, blocks []any) int {
+func displacedHeading(ws *store.Workspace, batch []int, blocks []any, openingPage int) int {
 	candidatesMap := map[int]bool{}
 	inBatch := map[int]bool{}
 	for _, p := range batch {
@@ -444,12 +136,13 @@ func displacedHeading(ws *store.Workspace, batch []int, blocks []any) int {
 	}
 	sort.Ints(candidates)
 	for _, n := range candidates {
-		if n < 2 {
+		if n < 2 || (openingPage > 0 && openingPage != n) {
 			continue
 		}
+
 		previous := strings.TrimSpace(sourceText(ws.Root, n-1))
 		loc := displacedSectionRE.FindStringSubmatchIndex(previous)
-		if loc == nil {
+		if loc == nil || tableOpening(ws.Root, n, blocks) {
 			continue
 		}
 		paragraphs := paraSplitRE.Split(strings.TrimSpace(sourceText(ws.Root, n)), 4)
@@ -517,4 +210,272 @@ func displacedHeading(ws *store.Workspace, batch []int, blocks []any) int {
 		}
 	}
 	return 0
+}
+
+var paragraphBreak = regexp.MustCompile(`[.!?][ \r\t\n]*\n[ \r\t\n]*[A-Z]`)
+
+func beforeHeadingPhrases(source string, blocks []Object, boundaries map[int]bool, listed bool) []string {
+	for _, m := range boundaryHeadingRE.FindAllStringSubmatchIndex(firstRunes(source, 2000), -1) {
+		if m[2] < 0 {
+			rest, _ := afterPrintedBlocks(source[m[0]:], blocks, false)
+			if rest == source[m[0]:] {
+				continue
+			}
+		}
+		var out []string
+		for _, br := range paragraphBreak.FindAllStringIndex(source[:m[0]], -1) {
+			out = append(out, openingPhrases(source, br[1]-1, m[0], boundaries, listed, false)...)
+		}
+		return out
+	}
+	return nil
+}
+func wordMatch(words []string, s string) []int {
+	if len(words) == 0 {
+		return nil
+	}
+	pattern := make([]string, len(words))
+	for i, w := range words {
+		pattern[i] = regexp.QuoteMeta(w)
+	}
+	return regexp.MustCompile(strings.Join(pattern, `\s+`)).FindStringIndex(s)
+}
+
+var gapCaption = regexp.MustCompile(`(?:Figure|Table|Algorithm)\s+\d+\s*:`)
+
+func untilNextBlock(source, phrase string, blocks []Object, boundaries map[int]bool) []string {
+	match := wordMatch(strings.Fields(phrase), source)
+	if match == nil {
+		return nil
+	}
+	start, end := match[1], len(source)+1
+	for _, b := range blocks {
+		if strings.HasPrefix(Str(b["id"]), "boundary-") {
+			continue
+		}
+		words := strings.Fields(comparisonText(b))
+		m := wordMatch(words[:min(8, len(words))], firstRunes(source[start:], 1200))
+		if m != nil {
+			end = min(end, start+m[0])
+		}
+	}
+	if end > len(source) {
+		return nil
+	}
+	for pos := range boundaries {
+		if pos >= start && pos < end {
+			return nil
+		}
+	}
+	gap := strings.Join(strings.Fields(source[start:end]), " ")
+	if boundarySkipSyntaxRE.MatchString(gap) || gapCaption.MatchString(gap) {
+		return nil
+	}
+	var out []string
+	r := []rune(gap)
+	begin := 0
+	for _, cut := range append(englishSentenceCuts(gap), len(r)) {
+		sentence := strings.TrimSpace(string(r[begin:cut]))
+		first, _ := utf8.DecodeRuneInString(sentence)
+		if !unicode.IsUpper(first) || !sentenceEnd(sentence) || len(strings.Fields(sentence)) < 2 || len([]rune(sentence)) > 600 {
+			break
+		}
+		out = append(out, sentence)
+		begin = cut
+	}
+	return out
+}
+func sentenceEnd(s string) bool {
+	return strings.ContainsAny(lastRunes(strings.TrimRight(s, "\"”’)]"), 1), ".!?")
+}
+
+type BoundaryFinding struct {
+	Page                int
+	Phrase              string
+	Independent         bool
+	Copies              int
+	Printed, LeftSource string
+	AlreadySaved        bool
+}
+
+func tableOpening(root string, page int, blocks []any) bool {
+	if startsWithContinuedTable(boundarySource(root, page)) {
+		return true
+	}
+	for i := len(blocks) - 1; i >= 0; i-- {
+		b := Obj(blocks[i])
+		if Num(b["page"]) == page-1 && (Str(b["role"]) == "" || b["role"] == "abstract") {
+			return b["type"] == "table"
+		}
+	}
+	return false
+}
+func printedBlocks(blocks []Object) string {
+	var parts []string
+	for _, b := range blocks {
+		parts = append(parts, comparisonText(b))
+	}
+	return compactBoundary(strings.Join(parts, " "))
+}
+func boundaryFindings(ws *store.Workspace, batch []int, blocks, references []any, onlyPage int, paper Object, ownership bool) []BoundaryFinding {
+	byPage := map[int][]Object{}
+	referenceStart := int(^uint(0) >> 1)
+	collect := func(raw any, stored bool) {
+		b := Obj(raw)
+		n := Num(b["page"])
+		if b["type"] == "references" && n > 0 {
+			referenceStart = min(referenceStart, n)
+		}
+		if contains(batch, n) != stored {
+			byPage[n] = append(byPage[n], b)
+		}
+	}
+	for _, b := range List(paper["blocks"]) {
+		collect(b, true)
+	}
+	for _, b := range blocks {
+		collect(b, false)
+	}
+	edges := []int{onlyPage}
+	if onlyPage == 0 {
+		edges = nil
+		for _, n := range batch {
+			edges = append(edges, n, n+1)
+		}
+		edges = unique(edges)
+	}
+	var out []BoundaryFinding
+	for _, n := range edges {
+		prev, next := byPage[n-1], byPage[n]
+		if n < 2 || len(next) == 0 {
+			continue
+		}
+		leftSrc, rightSrc := boundarySource(ws.Root, n-1), boundarySource(ws.Root, n)
+		if leftSrc == "" || rightSrc == "" || startsWithContinuedTable(rightSrc) {
+			continue
+		}
+		var last Object
+		for i := len(prev) - 1; i >= 0; i-- {
+			if Str(prev[i]["role"]) == "" || prev[i]["role"] == "abstract" {
+				last = prev[i]
+				break
+			}
+		}
+		if last["type"] == "table" {
+			continue
+		}
+		left, right := printedBlocks(prev), printedBlocks(next)
+		pl, pr := compactBoundary(leftSrc), compactBoundary(rightSrc)
+		var boxes [][4]float64
+		hasTable, listed := false, false
+		for _, b := range next {
+			switch b["type"] {
+			case "figure":
+				coords := List(b["abox"])
+				if len(coords) == 0 {
+					coords = List(b["box"])
+				}
+				if len(coords) == 4 {
+					var box [4]float64
+					for i, v := range coords {
+						f, _ := v.(float64)
+						box[i] = max(0, min(1, f))
+					}
+					if box[2]-box[0] >= .02 && box[3]-box[1] >= .02 {
+						boxes = append(boxes, box)
+					}
+				}
+			case "table":
+				hasTable = hasTable || Str(b["caption_en"]) != ""
+			case "list":
+				listed = true
+			}
+		}
+		figures, bounds := layoutLines(rightSrc, pageGlyphs(ws.Root, n), boxes, hasTable)
+		maps.Copy(bounds, figures)
+		rightSrc = separateNoteCalls(rightSrc, next)
+		start := 0
+		for _, line := range strings.SplitAfter(rightSrc, "\n") {
+			if strings.TrimSpace(line) != "" && !figures[start] {
+				break
+			}
+			start += len(line)
+		}
+		opening, kind := afterPrintedBlocks(rightSrc[start:], next, true)
+		if n >= referenceStart {
+			refs := references
+			if !contains(batch, n) {
+				refs = List(paper["references"])
+			}
+			for _, ref := range refs {
+				if text := Str(Obj(ref)["text"]); strings.TrimSpace(text) != "" {
+					if rest := afterPrintedText(opening, text, false); rest != opening {
+						opening, kind = rest, "references"
+					}
+				}
+			}
+		}
+		first, _ := utf8.DecodeRuneInString(opening)
+		standalone := kind == "heading" || sentenceEnd(leftSrc) && unicode.IsUpper(first)
+		if kind != "heading" {
+			tail := lastRunes(pl, 24)
+			if len(prev) > 0 {
+				if last["type"] != "para" || len([]rune(tail)) < 12 || !strings.Contains(compactBoundary(comparisonText(last)), tail) {
+					continue
+				}
+			} else if !contains(batch, n) || right == "" || !strings.Contains(pr, firstRunes(right, 24)) {
+				continue
+			}
+		}
+		shortTail := len(prev) > 0 && !standalone && unicode.IsLower(first) && !strings.ContainsAny(lastRunes(leftSrc, 1), ".!?:")
+		phrases := openingPhrases(rightSrc, len(rightSrc)-len(opening), len(rightSrc), bounds, listed, shortTail)
+		independent := map[string]bool{}
+		for i, p := range phrases {
+			independent[p] = standalone || i > 0
+		}
+		var extra []string
+		if ownership && !standalone && len(phrases) > 0 {
+			last := phrases[len(phrases)-1]
+			if !strings.Contains(right, compactBoundary(last)) {
+				extra = untilNextBlock(rightSrc, last, next, bounds)
+			}
+		}
+		for _, p := range append(extra, beforeHeadingPhrases(rightSrc, next, bounds, listed)...) {
+			if _, ok := independent[p]; !ok {
+				phrases = append(phrases, p)
+			}
+			independent[p] = true
+		}
+		for _, phrase := range phrases {
+			newPara := independent[phrase]
+			if len(prev) == 0 && !newPara {
+				continue
+			}
+			key := compactBoundary(phrase)
+			if key == "" || strings.Count(pr, key) != 1 || strings.Contains(pl, key) {
+				continue
+			}
+			copies := strings.Count(left+right, key)
+			moveTail := shortTail && !newPara && strings.Contains(right, key) && !strings.Contains(left, key)
+			moveNext := newPara && contains(ints(Obj(paper["translation"])["boundary_starts"]), n) && strings.Contains(left, key)
+			if copies == 1 && !(ownership && (moveTail || moveNext)) || copies == 0 && !contains(batch, n) && newPara {
+				continue
+			}
+			saved, current := "", left
+			if !contains(batch, n-1) {
+				saved = left
+			}
+			if contains(batch, n) {
+				current = right
+			} else {
+				saved += right
+			}
+			already := strings.Contains(saved, key)
+			if already && !strings.Contains(current, key) {
+				continue
+			}
+			out = append(out, BoundaryFinding{n, phrase, newPara, copies, rightSrc, leftSrc, already})
+		}
+	}
+	return out
 }
