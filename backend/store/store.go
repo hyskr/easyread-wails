@@ -272,9 +272,15 @@ func (w *Workspace) SourcePDF() (string, error) {
 	return linked, nil
 }
 func (w *Workspace) PatchItem(fields Object) (Object, error) {
+	item, _, err := w.PatchItemCategories(fields)
+	return item, err
+}
+
+// PatchItemCategories returns the categories newly added by this update.
+func (w *Workspace) PatchItemCategories(fields Object) (Object, []string, error) {
 	if v, ok := fields["ai_indexed"]; ok {
 		if _, ok := v.(bool); !ok {
-			return nil, errors.New("ai_indexed must be boolean")
+			return nil, nil, errors.New("ai_indexed must be boolean")
 		}
 	}
 	category, add := fields["add_category"]
@@ -282,11 +288,18 @@ func (w *Workspace) PatchItem(fields Object) (Object, error) {
 		name, ok := category.(string)
 		_, replace := fields["tags"]
 		if !ok || strings.TrimSpace(name) == "" || utf8.RuneCountInString(name) > 120 || replace {
-			return nil, errors.New("invalid category")
+			return nil, nil, errors.New("invalid category")
 		}
 	}
 	var result Object
+	var added []string
 	e := w.Update("item", func(item Object) error {
+		before := map[string]bool{}
+		for _, tag := range array(item["tags"]) {
+			if name, ok := tag.(string); ok {
+				before[name] = true
+			}
+		}
 		for _, k := range []string{"tags", "status", "starred", "rating", "last_opened", "meta_override", "archived", "ai_indexed"} {
 			if v, ok := fields[k]; ok {
 				item[k] = v
@@ -306,10 +319,16 @@ func (w *Workspace) PatchItem(fields Object) (Object, error) {
 			}
 		}
 		item["updated"] = Now()
+		for _, tag := range array(item["tags"]) {
+			if name, ok := tag.(string); ok && !before[name] {
+				added = append(added, name)
+				before[name] = true
+			}
+		}
 		result = item
 		return nil
 	})
-	return result, e
+	return result, added, e
 }
 func ApplyOps(reader Object, ops []Object) ([]string, error) {
 	applied := []string{}

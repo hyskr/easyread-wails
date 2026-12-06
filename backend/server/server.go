@@ -90,7 +90,7 @@ func New(home string, assets fs.FS) (*App, error) {
 	a.Jobs = jobs.New(lib, cfg)
 	a.Bulk = importer.New(lib, cfg)
 	a.Bulk.OnImported = func(ws *store.Workspace) error { _, err := a.Jobs.Prepare(ws); return err }
-	a.similar = newSimilarTasks(lib, cfg)
+	a.similar = newSimilarTasks(lib, cfg, a.maybeTranslateJoined)
 	if err := a.startFolderWatch(); err != nil {
 		a.Close()
 		return nil, err
@@ -260,7 +260,7 @@ func (a *App) get(w http.ResponseWriter, r *http.Request) error {
 	switch p {
 	case "/", "/index.html":
 		return a.page(w, r, "library.html")
-	case "/babeldoc", "/web/babeldoc.html":
+	case "/projects", "/projects/", "/babeldoc", "/web/babeldoc.html":
 		http.Redirect(w, r, "/", 302)
 		return nil
 	case "/web/tabs.html":
@@ -562,6 +562,9 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 		for k, x := range q {
 			v[k] = x[0]
 		}
+		if q.Get("babeldoc") == "1" {
+			delete(v, "category")
+		}
 		v["read"] = q.Get("read") == "1"
 		v["translate"] = q.Get("translate") != "0"
 		return a.importResult(w, ws, fresh, v)
@@ -726,9 +729,15 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 		if !ok {
 			return fmt.Errorf("请选择是否启用项目文件夹")
 		}
-		id, err := a.configureProjectFolder(text(b["path"]), enabled)
+		id, err := a.configureProjectFolder(text(b["path"]), enabled, b["workspace"], b["auto_translate"], b["category"])
 		e = err
 		v = Object{"id": id}
+	case "/api/library/project-category":
+		if _, ok := b["target"]; !ok {
+			return errors.New("Missing target category")
+		}
+		e = a.moveProjectCategories(b["source"], b["target"])
+		v = Object{"ok": true}
 	case "/api/migrate/start":
 		v, e = a.Bulk.Start(b)
 	case "/api/migrate/stop":
@@ -808,7 +817,11 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 			}
 			v = result
 		case "item":
-			v, e = ws.PatchItem(b)
+			var added []string
+			v, added, e = ws.PatchItemCategories(b)
+			if e == nil && len(added) > 0 {
+				_, e = a.maybeTranslateJoined(ws, added)
+			}
 		case "translate":
 			v, e = a.Jobs.Enqueue(ws, b)
 		case "figure-images":
@@ -893,6 +906,11 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 	return e
 }
 func (a *App) importResult(w http.ResponseWriter, ws *store.Workspace, fresh bool, b Object) error {
+	cat := clipRunes(strings.TrimSpace(text(b["category"])), 120)
+	added, e := applyImportCategory(ws, cat)
+	if e != nil {
+		return e
+	}
 	paper, e := ws.Load("paper")
 	if e != nil {
 		return e
@@ -909,6 +927,12 @@ func (a *App) importResult(w http.ResponseWriter, ws *store.Workspace, fresh boo
 		} else {
 			_, e = a.Jobs.Enqueue(ws, b)
 		}
+		if e != nil {
+			return e
+		}
+	}
+	if !queued && added && b["translate"] != false && b["read"] != true {
+		queued, e = a.maybeTranslateJoined(ws, []string{cat})
 		if e != nil {
 			return e
 		}

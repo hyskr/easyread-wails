@@ -22,6 +22,7 @@ import (
 var similarIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{4,64}$`)
 
 type similarTasks struct {
+	joined  func(*store.Workspace, []string) (bool, error)
 	lib     *store.Library
 	cfgMgr  *config.Manager
 	folder  string
@@ -34,8 +35,8 @@ type similarTasks struct {
 	wg      sync.WaitGroup
 }
 
-func newSimilarTasks(lib *store.Library, cfgMgr *config.Manager) *similarTasks {
-	s := &similarTasks{
+func newSimilarTasks(lib *store.Library, cfgMgr *config.Manager, joined func(*store.Workspace, []string) (bool, error)) *similarTasks {
+	s := &similarTasks{joined: joined,
 		lib:     lib,
 		cfgMgr:  cfgMgr,
 		folder:  filepath.Join(lib.Root, ".similar-papers"),
@@ -553,7 +554,11 @@ func (s *similarTasks) File(body Object) (Object, error) {
 	}
 	for _, pid := range members {
 		if ws, err := s.lib.Workspace(pid); err == nil && ws != nil {
-			if _, err := ws.PatchItem(Object{"add_category": name}); err != nil {
+			_, added, err := ws.PatchItemCategories(Object{"add_category": name})
+			if err == nil && len(added) > 0 {
+				_, err = s.joined(ws, added)
+			}
+			if err != nil {
 				return nil, err
 			}
 		}

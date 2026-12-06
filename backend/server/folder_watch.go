@@ -8,33 +8,40 @@ import (
 	"fmt"
 	"github.com/hyskr/easyread/backend/store"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
 type watchOptions struct {
-	Project      string             `json:"project,omitempty"`
-	Path         string             `json:"path"`
-	Link         bool               `json:"link"`
-	KeepFilename bool               `json:"keep_filename"`
-	Done         map[string][]int64 `json:"done"`
-	Members      map[string]string  `json:"members,omitempty"`
+	Workspace         string             `json:"workspace,omitempty"`
+	Category          string             `json:"category,omitempty"`
+	AutoTranslate     bool               `json:"auto_translate,omitempty"`
+	TranslateBaseline map[string][]int64 `json:"translate_baseline,omitempty"`
+	Project           string             `json:"project,omitempty"`
+	Path              string             `json:"path"`
+	Link              bool               `json:"link"`
+	KeepFilename      bool               `json:"keep_filename"`
+	Done              map[string][]int64 `json:"done"`
+	Members           map[string]string  `json:"members,omitempty"`
 }
 type folderWatch struct {
-	mu       sync.Mutex
-	path     string
-	roots    map[string]*watchOptions
-	previous map[string]map[string][]int64
+	scanMu       sync.Mutex
+	projectScans map[string]Object
+	mu           sync.Mutex
+	path         string
+	roots        map[string]*watchOptions
+	previous     map[string]map[string][]int64
 }
 
 func (a *App) startFolderWatch() error {
 	w := &a.watch
 	w.path = filepath.Join(a.Config.Home, "folder-watch", fmt.Sprintf("%x.json", sha256.Sum256([]byte(a.Library.Root))))
 	w.roots = map[string]*watchOptions{}
+	w.projectScans = map[string]Object{}
 	w.previous = map[string]map[string][]int64{}
 	b, err := os.ReadFile(w.path)
 	if err == nil {
@@ -72,101 +79,6 @@ func (w *folderWatch) options(path string) any {
 	}
 	return nil
 }
-func (w *folderWatch) projects() []Object {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	out := []Object{}
-	for _, opt := range w.roots {
-		if opt == nil || opt.Project == "" {
-			continue
-		}
-		seen := map[string]bool{}
-		papers := []string{}
-		for _, pid := range opt.Members {
-			if pid != "" && !seen[pid] {
-				seen[pid] = true
-				papers = append(papers, pid)
-			}
-		}
-		sort.Strings(papers)
-		name := filepath.Base(opt.Path)
-		if name == "" || name == "." || name == string(filepath.Separator) {
-			name = opt.Path
-		}
-		out = append(out, Object{
-			"id":     opt.Project,
-			"path":   opt.Path,
-			"name":   name,
-			"papers": papers,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return text(out[i]["path"]) < text(out[j]["path"]) })
-	return out
-}
-
-func (a *App) configureProjectFolder(raw string, enabled bool) (string, error) {
-	path := raw
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		if h, err := os.UserHomeDir(); err == nil {
-			path = filepath.Join(h, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
-		}
-	}
-	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("找不到这个文件夹：%s", raw)
-	}
-	path = filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
-	} else if enabled {
-		return "", fmt.Errorf("找不到这个文件夹：%s", raw)
-	}
-	key := "project:" + path
-	ident := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))[:24]
-
-	w := &a.watch
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	roots := map[string]*watchOptions{}
-	for k, opts := range w.roots {
-		roots[k] = opts
-	}
-	if enabled {
-		info, err := os.Stat(path)
-		if err != nil || !info.IsDir() {
-			return "", fmt.Errorf("找不到这个文件夹：%s", raw)
-		}
-		if within(a.Library.Root, path) || within(path, a.Library.Root) {
-			return "", fmt.Errorf("项目文件夹与文献库目录不能互相包含")
-		}
-		if roots[key] == nil {
-			roots[key] = &watchOptions{
-				Project: ident,
-				Path:    path,
-				Done:    map[string][]int64{},
-				Members: map[string]string{},
-			}
-			if err := os.MkdirAll(filepath.Dir(w.path), 0700); err != nil {
-				return "", err
-			}
-			if err := store.WriteJSON(w.path, roots); err != nil {
-				return "", err
-			}
-			w.roots = roots
-		}
-	} else if roots[key] != nil {
-		delete(roots, key)
-		if err := os.MkdirAll(filepath.Dir(w.path), 0700); err != nil {
-			return "", err
-		}
-		if err := store.WriteJSON(w.path, roots); err != nil {
-			return "", err
-		}
-		w.roots = roots
-		delete(w.previous, key)
-	}
-	return ident, nil
-}
-
 func (a *App) configureWatch(b Object) error {
 	path := text(b["path"])
 	if !filepath.IsAbs(path) {
@@ -221,23 +133,16 @@ func (a *App) configureWatch(b Object) error {
 	} else {
 		delete(roots, path)
 	}
-	if err := os.MkdirAll(filepath.Dir(w.path), 0700); err != nil {
+	if err := w.save(roots); err != nil {
 		return err
 	}
-	if err := store.WriteJSON(w.path, roots); err != nil {
-		return err
-	}
-	w.roots = roots
 	delete(w.previous, path)
 	return nil
 }
 func (a *App) pollFolders() {
 	w := &a.watch
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if len(w.roots) == 0 {
-		return
-	}
+	w.scanMu.Lock()
+	defer w.scanMu.Unlock()
 	a.mu.Lock()
 	if a.status != "idle" {
 		a.mu.Unlock()
@@ -246,41 +151,39 @@ func (a *App) pollFolders() {
 	a.active++
 	a.mu.Unlock()
 	defer func() { a.mu.Lock(); a.active--; a.mu.Unlock() }()
-	for mapKey, opt := range w.roots {
+	w.mu.Lock()
+	roots := maps.Clone(w.roots)
+	w.mu.Unlock()
+	for key, entry := range roots {
 		if a.background.Err() != nil {
 			return
 		}
-		if err := a.scanFolder(mapKey, opt); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("automatic folder import: %v", err)
+		if entry != nil && entry.Path != "" {
+			if err := a.scanFolder(key, entry); err != nil {
+				log.Printf("automatic folder import: %v", err)
+			}
 		}
 	}
 }
 func sameStamp(a, b []int64) bool { return len(a) >= 2 && len(b) >= 2 && a[0] == b[0] && a[1] == b[1] }
-func (a *App) scanFolder(mapKey string, opt *watchOptions) error {
-	if opt == nil {
-		return nil
-	}
-	root := opt.Path
-	if root == "" {
-		root = strings.TrimPrefix(mapKey, "project:")
-	}
+func (a *App) walkFolder(root string) (map[string][]int64, error) {
 	real, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if real != root {
-		return fmt.Errorf("watched path now resolves elsewhere")
+		return nil, errors.New("watched path now resolves elsewhere")
 	}
-	w := &a.watch
-	project := opt.Project != ""
 	found := map[string][]int64{}
-	changed := false
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if a.background.Err() != nil {
 			return a.background.Err()
+		}
+		if path == root && !d.IsDir() {
+			return errors.New("请选择文件夹")
 		}
 		if path != root && strings.HasPrefix(d.Name(), ".") {
 			if d.IsDir() {
@@ -292,89 +195,171 @@ func (a *App) scanFolder(mapKey string, opt *watchOptions) error {
 			return nil
 		}
 		if len(found) >= 5000 {
-			return fmt.Errorf("自动导入目录超过 5000 个 PDF")
+			return errors.New("自动导入目录超过 5000 个 PDF")
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(root, path)
-		rel = filepath.ToSlash(rel)
-		stamp := []int64{info.Size(), info.ModTime().UnixNano()}
-		found[rel] = stamp
-		if sameStamp(opt.Done[rel], stamp) || !sameStamp(w.previous[mapKey][rel], stamp) {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil
-		}
-		after, err := os.Lstat(path)
-		if err != nil || !after.Mode().IsRegular() || !os.SameFile(info, after) || !info.ModTime().Equal(after.ModTime()) || !bytes.HasPrefix(data, []byte("%PDF")) || !bytes.Contains(data[max(0, len(data)-65536):], []byte("%%EOF")) {
-			return nil
-		}
-		var ws *store.Workspace
-		if opt.Link {
-			ws, _, err = a.Library.ImportPath(path, nil, true, opt.KeepFilename)
-		} else {
-			ws, _, err = a.Library.ImportPDF(data, d.Name(), nil, opt.KeepFilename)
-		}
-		if err != nil {
-			return err
-		}
-		if project {
-			if opt.Members == nil {
-				opt.Members = map[string]string{}
-			}
-			opt.Members[rel] = ws.ID()
-		} else {
-			category := filepath.ToSlash(filepath.Join(filepath.Base(root), filepath.Dir(rel)))
-			if _, err = ws.PatchItem(Object{"add_category": category}); err != nil {
-				return err
-			}
-		}
-		p, err := ws.Load("paper")
-		if err != nil {
-			return err
-		}
-		j, err := ws.Load("job")
-		if err != nil {
-			return err
-		}
-		if len(array(object(p["meta"])["pages"])) == 0 && j["state"] != "queued" && j["state"] != "running" {
-			if _, err = a.Jobs.Prepare(ws); err != nil {
-				return err
-			}
-		}
-		if opt.Done == nil {
-			opt.Done = map[string][]int64{}
-		}
-		opt.Done[rel] = stamp
-		changed = true
+		found[filepath.ToSlash(rel)] = []int64{info.Size(), info.ModTime().UnixNano()}
 		return nil
 	})
-	if err == nil {
-		w.previous[mapKey] = found
-		for rel := range opt.Done {
-			if _, ok := found[rel]; !ok {
-				delete(opt.Done, rel)
-				if opt.Members != nil {
-					delete(opt.Members, rel)
-				}
-				changed = true
-			}
+	return found, err
+}
+
+func (a *App) scanFolder(key string, opt *watchOptions) error {
+	if opt == nil || opt.Path == "" {
+		return nil
+	}
+	w := &a.watch
+	found, err := a.walkFolder(opt.Path)
+	w.mu.Lock()
+	if w.roots[key] != opt {
+		w.mu.Unlock()
+		return nil
+	}
+	if err != nil {
+		if opt.Project != "" {
+			w.projectScans[key] = Object{"state": "error", "message": err.Error()}
 		}
-		for rel := range opt.Members {
-			if _, ok := opt.Done[rel]; !ok {
-				delete(opt.Members, rel)
-				changed = true
+		w.mu.Unlock()
+		return err
+	}
+	previous := w.previous[key]
+	w.previous[key] = found
+	w.mu.Unlock()
+	updated := *opt
+	updated.Done = map[string][]int64{}
+	updated.Members = map[string]string{}
+	updated.TranslateBaseline = map[string][]int64{}
+	scan := Object{"state": "ready"}
+	for rel, stamp := range found {
+		if old := opt.TranslateBaseline[rel]; old != nil {
+			updated.TranslateBaseline[rel] = old
+		}
+		if pid := opt.Members[rel]; pid != "" {
+			updated.Members[rel] = pid
+		}
+		if sameStamp(opt.Done[rel], stamp) {
+			updated.Done[rel] = stamp
+			continue
+		}
+		if !sameStamp(previous[rel], stamp) {
+			if scan["state"] != "error" {
+				scan["state"] = "scanning"
 			}
+			continue
+		}
+		path := filepath.Join(opt.Path, filepath.FromSlash(rel))
+		data, readErr := readWatchFile(path, stamp)
+		w.mu.Lock()
+		if w.roots[key] != opt || a.background.Err() != nil {
+			w.mu.Unlock()
+			return nil
+		}
+		var pid string
+		var settled bool
+		if readErr == nil {
+			pid, settled, readErr = a.importWatchedFile(opt, rel, path, data, opt.AutoTranslate && !sameStamp(opt.TranslateBaseline[rel], stamp))
+		}
+		w.mu.Unlock()
+		if pid != "" && opt.Project != "" {
+			updated.Members[rel] = pid
+		}
+		if readErr != nil {
+			if scan["state"] != "error" {
+				scan = Object{"state": "error", "message": rel + " — " + readErr.Error()}
+			}
+			continue
+		}
+		if settled {
+			updated.Done[rel] = stamp
+		} else if scan["state"] != "error" {
+			scan["state"] = "scanning"
 		}
 	}
-	if changed {
-		if saveErr := store.WriteJSON(w.path, w.roots); saveErr != nil {
-			return saveErr
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.roots[key] != opt {
+		return nil
+	}
+	if opt.Project != "" {
+		w.projectScans[key] = scan
+	}
+	if !maps.Equal(opt.Members, updated.Members) || !maps.EqualFunc(opt.Done, updated.Done, sameStamp) || !maps.EqualFunc(opt.TranslateBaseline, updated.TranslateBaseline, sameStamp) {
+		roots := maps.Clone(w.roots)
+		roots[key] = &updated
+		return w.save(roots)
+	}
+	return nil
+}
+
+func readWatchFile(path string, stamp []int64) ([]byte, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	if real != path {
+		return nil, errors.New("watched path now resolves elsewhere")
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() || before.Size() != stamp[0] || before.ModTime().UnixNano() != stamp[1] {
+		return nil, errors.New("PDF changed during scan")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	after, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(before, after) || after.ModTime() != before.ModTime() || int64(len(data)) != stamp[0] || !bytes.HasPrefix(data, []byte("%PDF")) || !bytes.Contains(data[max(0, len(data)-65536):], []byte("%%EOF")) {
+		return nil, errors.New("incomplete or changed PDF")
+	}
+	return data, nil
+}
+func (a *App) importWatchedFile(opt *watchOptions, rel, path string, data []byte, translate bool) (string, bool, error) {
+	var ws *store.Workspace
+	var err error
+	if opt.Link {
+		ws, _, err = a.Library.ImportPath(path, nil, true, opt.KeepFilename)
+	} else {
+		ws, _, err = a.Library.ImportPDF(data, filepath.Base(path), nil, opt.KeepFilename)
+	}
+	if err != nil {
+		return "", false, err
+	}
+	cat := opt.Category
+	if opt.Project == "" {
+		cat = filepath.ToSlash(filepath.Join(filepath.Base(opt.Path), filepath.Dir(rel)))
+	}
+	if cat != "" {
+		if _, err = ws.PatchItem(Object{"add_category": cat}); err != nil {
+			return "", false, err
 		}
 	}
-	return err
+	p, err := ws.Load("paper")
+	if err != nil {
+		return "", false, err
+	}
+	j, err := ws.Load("job")
+	if err != nil {
+		return "", false, err
+	}
+	if translate {
+		switch translationState(p, j) {
+		case "busy":
+			return ws.ID(), j["state"] == "confirm", nil
+		case "queued":
+			_, err = a.Jobs.Enqueue(ws, Object{"translate": true})
+		}
+	} else if len(array(object(p["meta"])["pages"])) == 0 && j["state"] != "queued" && j["state"] != "running" && j["state"] != "confirm" {
+		_, err = a.Jobs.Prepare(ws)
+	}
+	return ws.ID(), err == nil, err
 }
