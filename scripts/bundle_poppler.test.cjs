@@ -24,16 +24,21 @@ test('macOS relocation recursively copies libraries and rewrites loaders', () =>
   const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
   const oldDir = process.env.EASYREAD_PDF_BIN; const originalExec = child.execFileSync;
   const changes = [];
+  const signatures = [];
   try {
     Object.defineProperty(process, 'platform', { value: 'darwin' }); process.env.EASYREAD_PDF_BIN = bin;
     child.execFileSync = (cmd, args) => {
+      if (cmd === '/usr/bin/codesign') signatures.push(args);
       if (cmd === 'brew' && args[0] === '--prefix') return dataPrefix;
       if (cmd === '/usr/bin/otool' && args[0] === '-L') {
         const file = args[1]; const isSource = file.startsWith(path.join(root, 'source'));
         const deps = isSource ? (tools.includes(path.basename(file)) ? [a] : (file === a ? [a, b] : [b])) : [];
         return `${file}:\n${deps.map(d => `\t${d} (compatibility version 1.0.0, current version 1.0.0)`).join('\n')}\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n`;
       }
-      if (cmd === '/usr/bin/install_name_tool') changes.push(args);
+      if (cmd === '/usr/bin/install_name_tool') {
+        assert.equal(signatures.length, 0, 'preserve input signatures during relocation');
+        changes.push(args);
+      }
       return '';
     };
     delete require.cache[modulePath]; const { bundlePoppler } = require(modulePath);
@@ -43,6 +48,9 @@ test('macOS relocation recursively copies libraries and rewrites loaders', () =>
     assert.equal(fs.readFileSync(path.join(out, 'lib/libb.dylib'), 'utf8'), 'b');
     assert.ok(changes.some(a => a[0] === '-change' && a[2] === '@loader_path/../lib/liba.dylib'));
     assert.ok(changes.some(a => a[0] === '-change' && a[2] === '@loader_path/libb.dylib'));
+    const relocated = new Set(changes.map(args => args.at(-1)));
+    assert.deepEqual(new Set(signatures.map(args => args.at(-1))), relocated);
+    for (const args of signatures) assert.deepEqual(args.slice(0, -1), ['--force', '--sign', '-']);
     assert.ok(fs.existsSync(path.join(out, 'PDF-THIRD-PARTY-NOTICES.txt')));
     assert.ok(fs.existsSync(path.join(out, 'fonts/fonts.conf')));
   } finally {

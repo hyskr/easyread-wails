@@ -72,7 +72,8 @@ function bundleMac(stage, sources) {
     names.set(base, real); const dest = path.join(isEntry ? bin : lib, base); registry.set(real, dest);
     fs.copyFileSync(real, dest); fs.chmodSync(dest, 0o755);
     const cellar = real.match(/^(.*\/Cellar\/([^/]+)\/[^/]+)\//); if (cellar) packages.set(cellar[2], cellar[1]);
-    try { run('/usr/bin/codesign', ['--remove-signature', dest]); } catch { /* unsigned input */ }
+    // Keep LC_CODE_SIGNATURE while editing so install_name_tool can account for
+    // signature alignment padding in __LINKEDIT. Replace the signature below.
     const arch = process.env.GOARCH || (process.arch === 'arm64' ? 'arm64' : 'amd64');
     run('/usr/bin/lipo', [dest, '-verify_arch', arch === 'amd64' ? 'x86_64' : arch]);
     const search = [...rpaths(real).map(v => v.replace('@loader_path', path.dirname(real)).replace('@executable_path', path.dirname(entry))), ...inherited];
