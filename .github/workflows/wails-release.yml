@@ -7,10 +7,15 @@ on:
     paths: ['desktop-wails/**', 'backend/**', 'easyread/web/**', 'scripts/build_wails.sh', 'scripts/build_backend.cjs', 'scripts/bundle_poppler.cjs', '.github/workflows/wails-release.yml']
 permissions:
   contents: write
+concurrency:
+  group: wails-macos-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
   macos:
     if: github.repository == 'hyskr/easyread-wails'
     runs-on: macos-15
+    env:
+      FULL_BUILD: ${{ startsWith(github.ref, 'refs/tags/wails-v') || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -22,8 +27,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ env.FULL_BUILD == 'true' && 'npm' || '' }}
       - run: npm ci --ignore-scripts
+        if: env.FULL_BUILD == 'true'
+      - name: Locate Homebrew bottle cache
+        id: brew-cache
+        run: |
+          echo "downloads=$(brew --cache)/downloads" >> "$GITHUB_OUTPUT"
+          echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - name: Cache Homebrew bottles
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.brew-cache.outputs.downloads }}/*.bottle*.tar.gz
+          key: poppler-macos-15-${{ runner.arch }}-${{ steps.brew-cache.outputs.image }}
       - run: brew install poppler
       - name: Test Go backend
         working-directory: backend
@@ -31,7 +47,13 @@ jobs:
       - name: Test native desktop helpers
         working-directory: desktop-wails
         run: CGO_LDFLAGS='-framework UniformTypeIdentifiers' go test ./...
+      - name: Smoke test backend with Homebrew Poppler
+        if: env.FULL_BUILD != 'true'
+        run: |
+          CGO_ENABLED=0 go build -C backend -o "$RUNNER_TEMP/easyread-backend" ./cmd/easyread
+          EASYREAD_PDF_BIN="$(brew --prefix poppler)/bin" node tests/backend/native-smoke.cjs "$RUNNER_TEMP/easyread-backend"
       - name: Build and sign
+        if: env.FULL_BUILD == 'true'
         run: |
           if [[ "$GITHUB_REF_NAME" == wails-v* ]]; then export WAILS_VERSION="${GITHUB_REF_NAME#wails-v}"; fi
           ./scripts/build_wails.sh
@@ -39,8 +61,10 @@ jobs:
           MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}
           MAC_SIGN_P12_PASSWORD: ${{ secrets.MAC_SIGN_P12_PASSWORD }}
       - name: Native PDF and persistence smoke test
+        if: env.FULL_BUILD == 'true'
         run: EASYREAD_PDF_BIN="$PWD/build/backend/bin" node tests/backend/native-smoke.cjs
       - name: Package
+        if: env.FULL_BUILD == 'true'
         run: |
           mkdir -p release/staging
           ditto 'desktop-wails/build/bin/EasyRead Wails.app' 'release/staging/EasyRead Wails.app'
@@ -48,6 +72,7 @@ jobs:
           hdiutil create -volname 'EasyRead Wails' -srcfolder release/staging -ov -format UDZO release/EasyRead-Wails-arm64.dmg
           ditto -c -k --sequesterRsrc --keepParent 'desktop-wails/build/bin/EasyRead Wails.app' release/EasyRead-Wails-arm64.zip
       - uses: actions/upload-artifact@v4
+        if: env.FULL_BUILD == 'true'
         with:
           name: EasyRead-Wails-macOS-arm64
           path: |
