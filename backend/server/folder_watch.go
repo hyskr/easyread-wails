@@ -11,12 +11,14 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 type watchOptions struct {
+	Subcategories     []string           `json:"subcategories,omitempty"`
 	Workspace         string             `json:"workspace,omitempty"`
 	Category          string             `json:"category,omitempty"`
 	AutoTranslate     bool               `json:"auto_translate,omitempty"`
@@ -170,16 +172,51 @@ func (a *App) pollFolders() {
 	}
 }
 func sameStamp(a, b []int64) bool { return len(a) >= 2 && len(b) >= 2 && a[0] == b[0] && a[1] == b[1] }
-func (a *App) walkFolder(root string) (map[string][]int64, error) {
+func watchRoot(root string) error {
 	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	if real != root {
+		return errors.New("watched path now resolves elsewhere")
+	}
+	return nil
+}
+
+func firstLevelDirs(root string) ([]string, error) {
+	if err := watchRoot(root); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
-	if real != root {
-		return nil, errors.New("watched path now resolves elsewhere")
+	var dirs []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(root, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			dirs = append(dirs, entry.Name())
+		}
 	}
+	return dirs, nil
+}
+
+func (a *App) walkFolder(root string) ([]string, map[string][]int64, error) {
+	if err := watchRoot(root); err != nil {
+		return nil, nil, err
+	}
+	var folders []string
 	found := map[string][]int64{}
-	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -195,6 +232,10 @@ func (a *App) walkFolder(root string) (map[string][]int64, error) {
 			}
 			return nil
 		}
+		if path != root && d.IsDir() {
+			rel, _ := filepath.Rel(root, path)
+			folders = append(folders, filepath.ToSlash(rel))
+		}
 		if !d.Type().IsRegular() || !strings.EqualFold(filepath.Ext(path), ".pdf") {
 			return nil
 		}
@@ -209,7 +250,7 @@ func (a *App) walkFolder(root string) (map[string][]int64, error) {
 		found[filepath.ToSlash(rel)] = []int64{info.Size(), info.ModTime().UnixNano()}
 		return nil
 	})
-	return found, err
+	return folders, found, err
 }
 
 func (a *App) scanFolder(key string, opt *watchOptions) error {
@@ -217,7 +258,7 @@ func (a *App) scanFolder(key string, opt *watchOptions) error {
 		return nil
 	}
 	w := &a.watch
-	found, err := a.walkFolder(opt.Path)
+	folders, found, err := a.walkFolder(opt.Path)
 	w.mu.Lock()
 	if w.roots[key] != opt {
 		w.mu.Unlock()
@@ -234,6 +275,9 @@ func (a *App) scanFolder(key string, opt *watchOptions) error {
 	w.previous[key] = found
 	w.mu.Unlock()
 	updated := *opt
+	if opt.Project != "" {
+		updated.Subcategories = projectSubcategories(opt.Category, folders)
+	}
 	updated.Done = map[string][]int64{}
 	updated.Members = map[string]string{}
 	updated.TranslateBaseline = map[string][]int64{}
@@ -293,7 +337,7 @@ func (a *App) scanFolder(key string, opt *watchOptions) error {
 	if opt.Project != "" {
 		w.projectScans[key] = scan
 	}
-	if !maps.Equal(opt.Members, updated.Members) || !maps.EqualFunc(opt.Done, updated.Done, sameStamp) || !maps.EqualFunc(opt.TranslateBaseline, updated.TranslateBaseline, sameStamp) {
+	if !slices.Equal(opt.Subcategories, updated.Subcategories) || !maps.Equal(opt.Members, updated.Members) || !maps.EqualFunc(opt.Done, updated.Done, sameStamp) || !maps.EqualFunc(opt.TranslateBaseline, updated.TranslateBaseline, sameStamp) {
 		roots := maps.Clone(w.roots)
 		roots[key] = &updated
 		return w.save(roots)
@@ -340,7 +384,7 @@ func (a *App) importWatchedFile(opt *watchOptions, rel, path string, data []byte
 	if err != nil {
 		return "", false, err
 	}
-	cat := opt.Category
+	cat := projectCategory(opt.Category, rel)
 	if opt.Project == "" {
 		cat = filepath.ToSlash(filepath.Join(filepath.Base(opt.Path), filepath.Dir(rel)))
 	}

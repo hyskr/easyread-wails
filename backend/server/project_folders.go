@@ -48,7 +48,7 @@ func (w *folderWatch) projects() []Object {
 		if opt.Category != "" {
 			category = opt.Category
 		}
-		out = append(out, Object{"id": opt.Project, "path": opt.Path, "name": name, "papers": papers, "scan": scan, "auto_translate": opt.AutoTranslate, "workspace": workspace, "category": category})
+		out = append(out, Object{"id": opt.Project, "path": opt.Path, "name": name, "papers": papers, "scan": scan, "auto_translate": opt.AutoTranslate, "workspace": workspace, "category": category, "subcategories": append([]string{}, opt.Subcategories...)})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		for _, k := range []string{"path", "category", "id"} {
@@ -147,12 +147,22 @@ func (a *App) configureProjectFolder(raw string, enabled bool, workspace, autoTr
 		if same {
 			entry = *old
 		}
+		entry.Category, entry.Workspace = cat, space
+		if cat != "" && info != nil && info.IsDir() {
+			w.mu.Unlock()
+			dirs, err := firstLevelDirs(path)
+			w.mu.Lock()
+			if err != nil {
+				return "", err
+			}
+			entry.Subcategories = projectSubcategories(cat, dirs)
+		}
 		if ok && auto != entry.AutoTranslate {
 			entry.AutoTranslate = auto
 			entry.TranslateBaseline = nil
 			if auto {
 				w.mu.Unlock()
-				entry.TranslateBaseline, err = a.walkFolder(path)
+				_, entry.TranslateBaseline, err = a.walkFolder(path)
 				w.mu.Lock()
 				if err != nil {
 					return "", err
@@ -188,26 +198,40 @@ func (a *App) moveProjectCategories(source, target any) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	roots := maps.Clone(w.roots)
+	changed := map[string]*watchOptions{}
 	var removed []string
 	for key, entry := range w.roots {
-		if entry.Category != src {
+		name := entry.Category
+		if name != src && !strings.HasPrefix(name, src+"/") {
 			continue
 		}
 		delete(roots, key)
 		removed = append(removed, key)
-		if dst != "" {
-			to := "project:category:" + dst
-			if roots[to] != nil {
-				return fmt.Errorf("已经有叫“%s”的分类", dst)
-			}
-			copy := *entry
-			copy.Category = dst
-			roots[to] = &copy
+		if dst == "" {
+			continue
 		}
+		updated := *entry
+		updated.Category = dst + strings.TrimPrefix(name, src)
+		updated.Subcategories = nil
+		if !strings.Contains(updated.Category, "/") {
+			updated.Subcategories = slices.Clone(entry.Subcategories)
+			for i, sub := range updated.Subcategories {
+				if suffix, ok := strings.CutPrefix(sub, name+"/"); ok {
+					updated.Subcategories[i] = updated.Category + "/" + suffix
+				}
+			}
+		}
+		changed["project:category:"+updated.Category] = &updated
 	}
 	if len(removed) == 0 {
 		return nil
 	}
+	for key := range changed {
+		if _, exists := roots[key]; exists {
+			return fmt.Errorf("已经有叫“%s”的分类", dst)
+		}
+	}
+	maps.Copy(roots, changed)
 	if err := w.save(roots); err != nil {
 		return err
 	}
@@ -219,11 +243,19 @@ func (a *App) moveProjectCategories(source, target any) error {
 }
 
 func (a *App) shouldAutoTranslate(categories []string) bool {
+	cats := map[string]bool{}
+	for _, category := range categories {
+		name := strings.TrimSpace(category)
+		cats[name] = true
+		if parent, _, ok := strings.Cut(name, "/"); ok {
+			cats[parent] = true
+		}
+	}
 	w := &a.watch
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, entry := range w.roots {
-		if entry.AutoTranslate && entry.Category != "" && slices.ContainsFunc(categories, func(name string) bool { return strings.TrimSpace(name) == entry.Category }) {
+		if entry.AutoTranslate && entry.Category != "" && cats[entry.Category] {
 			return true
 		}
 	}
@@ -261,4 +293,45 @@ func applyImportCategory(ws *store.Workspace, category string) (bool, error) {
 	}
 	_, added, err := ws.PatchItemCategories(Object{"add_category": cat})
 	return len(added) > 0, err
+}
+
+func catPath(parts ...string) string {
+	var segments []string
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			segments = append(segments, clipRunes(strings.ReplaceAll(part, "/", "／"), 40))
+		}
+	}
+	return clipRunes(strings.Join(segments, "/"), 120)
+}
+
+func projectCategory(category, rel string) string {
+	if category == "" || strings.Contains(category, "/") {
+		return category
+	}
+	first, _, nested := strings.Cut(filepath.ToSlash(rel), "/")
+	if !nested {
+		return category
+	}
+	return catPath(category, first)
+}
+
+func projectSubcategories(category string, folders []string) []string {
+	if category == "" || strings.Contains(category, "/") {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, folder := range folders {
+		first, _, _ := strings.Cut(folder, "/")
+		if first == "" {
+			continue
+		}
+		name := catPath(category, first)
+		if !seen[name] {
+			out = append(out, name)
+			seen[name] = true
+		}
+	}
+	return out
 }

@@ -23,6 +23,8 @@ EasyRead 运行时把地址写在数据目录的 `.server.json`（默认 `~/Easy
 
 ## 接口
 
+网页导入使用 `POST /api/import-url`，可传 `kind: "interactive"` 导入 HTTPS 互动网页。重复导入已有原文时，`translate: true` 将尚未翻译的网页批次入队。原页补译接口 `POST /api/p/{id}/translate-visible` 接收 `{"texts":["…"]}`。每批最多 96 项，每项最多 4000 个 Unicode 码点，总计最多 12000 个。返回的 `count` 是此次补译的不同片段数，全部命中目标语言缓存时为 0。
+
 文献库的内部重试入口是 `POST /api/p/{id}/translate`。`{"failed":true}` 重试上次失败的部分，其中 `job.boundary_failed` 对应的页只补跨页句。`{"boundaries":true}` 继续处理已保存正文的待核对页界，也可用于任务取消后的续跑。
 
 | 方法 | 路径 | 用途 |
@@ -73,4 +75,6 @@ easyread://open?id=<论文 id>
 
 文献库通过 `POST /api/library/project-folder` 提交绝对路径 `path`、布尔值 `enabled`、可选的项目标识 `workspace` 和布尔值 `auto_translate`。同一项目可以更换或解除目录关联。开启自动翻译时，已存在的 PDF 只收录，之后新增且写入完整的 PDF 进入常规翻译队列。`GET /api/library` 的 `projects` 返回项目标识和开关状态。
 
-传入可选的 `category`（文件夹名称）即可为该文件夹保存本地关联路径或独立开启 `auto_translate`（无本地路径时 `enabled: false, path: ""` 仅保存自动翻译规则）。当论文通过条目更新、智能归类或当前文件夹内导入新加入开启了 `auto_translate` 的文件夹时，未翻译的论文也会自动进入常规翻译队列。文件夹改名或删除时，`POST /api/library/project-category` 接收 `source` 和 `target` 更新规则，删除时传 `target: null`。
+传入可选的 `category`（文件夹名称）即可为该文件夹保存本地关联路径或独立开启 `auto_translate`（无本地路径时 `enabled: false, path: ""` 仅保存自动翻译规则）。当论文通过条目更新、智能归类或当前文件夹内导入新加入开启了 `auto_translate` 的文件夹时，未翻译的论文也会自动进入常规翻译队列。文件夹改名或删除时，`POST /api/library/project-category` 接收 `source` 和 `target` 更新本分类和子分类的规则，删除时传 `target: null`。
+
+关联目录的项目通过 `subcategories` 返回一级子目录对应的分类数组，空目录也会出现。目录根部的 PDF 归入父分类，更深目录的 PDF 归入相应的一级子分类。子分类继承父分类的自动翻译规则。
