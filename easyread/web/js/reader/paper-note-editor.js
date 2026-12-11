@@ -234,7 +234,10 @@
       const paragraphs = [];
       for (const part of parts) {
         const block = PR.blockById[part.anchor];
-        if (!block) continue;
+        if (!block) {
+          if (part.anchor === "head" && part.quote?.trim()) paragraphs.push({type:"paragraph", content:[{type:"text", text:part.quote}]});
+          continue;
+        }
         const title = PR.t("第 {page} 页", { page: block.page || 1 });
         if (block.type === "math" && block.tex) paragraphs.push({ type: "blockMath", attrs: { latex: block.tex } });
         else if (part.quoteHTML) {
@@ -246,7 +249,7 @@
             image.src = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob); });
           }
           paragraphs.push(...libraries.parseQuote(rich, container));
-        } else paragraphs.push({ type: "paragraph", content: [{ type: "text", text: part.quote }] });
+        } else paragraphs.push({ type: "paragraph", content: part.quoteContent || [{ type: "text", text: part.quote }] });
         paragraphs.push({ type: "paragraph", content: [{ type: "text", text: title, marks: [{ type: "link", attrs: { href: "#b-" + part.anchor } }] }] });
       }
       if (!paragraphs.length) return;

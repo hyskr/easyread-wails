@@ -153,6 +153,11 @@
       const b = menuItem(title(key), {annotations:"notes", notes:"paperNotes", map:"mindmap", gallery:"gallery", pages:"pages", chat:"chat"}[key], owner(key) >= 0);
       b.dataset.open = key; return b;
     }));
+    if (PR.canOpenInteractiveWeb?.()) {
+      const button = menuItem(PR.t("互动网页"));
+      button.onclick = () => { g.menu.hidePopover(); PR.openInteractiveWeb(); };
+      list.append(button);
+    }
     const separator = document.createElement("div"); separator.className = "dock-menu-separator"; separator.setAttribute("role", "separator"); list.append(separator);
     const pair = menuItem(PR.t("笔记与导图"), "notesAndMap"); pair.dataset.notePair = ""; list.append(pair);
     for (const [axis, label, action] of [["columns", PR.t("左右分栏"), "dockColumns"], ["rows", PR.t("上下分栏"), "dockRows"]]) {
