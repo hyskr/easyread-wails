@@ -23,6 +23,13 @@ func (l *Library) ImportWeb(source, snapshot string, meta Object, blocks []any) 
 	}
 	defer unlock()
 	if ws, err := l.Workspace(id); err == nil {
+		paper, err := ws.Load("paper")
+		if err != nil {
+			return nil, false, err
+		}
+		if obj(paper["meta"])["source_type"] != "web" {
+			return nil, false, fmt.Errorf("article ID already belongs to another source")
+		}
 		return ws, false, nil
 	}
 	root := filepath.Join(l.Root, id)

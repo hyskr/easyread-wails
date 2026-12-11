@@ -33,6 +33,7 @@ import (
 	"github.com/hyskr/easyread/backend/jobs"
 	"github.com/hyskr/easyread/backend/pdf"
 	"github.com/hyskr/easyread/backend/store"
+	"github.com/hyskr/easyread/backend/translate"
 )
 
 type Object = map[string]any
@@ -651,17 +652,23 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 		v, e = a.similar.Recommend(r.Context(), b)
 	case "/api/import-url", "/api/import-arxiv":
 		kind := text(b["kind"])
-		if kind != "" && kind != "auto" && kind != "web" && kind != "pdf" {
+		if kind != "" && kind != "auto" && kind != "web" && kind != "interactive" && kind != "pdf" {
 			return fmt.Errorf("unknown import type")
 		}
 		if kind != "pdf" {
 			if id, err := store.WebID(text(b["ref"])); err == nil {
 				if ws, err := a.Library.Workspace(id); err == nil {
-					return a.importResult(w, ws, false, b)
+					paper, err := ws.Load("paper")
+					if err != nil {
+						return err
+					}
+					if object(paper["meta"])["source_type"] == "web" {
+						return a.importResult(w, ws, false, b)
+					}
 				}
 			}
 		}
-		if text(b["kind"]) == "web" {
+		if kind == "web" || kind == "interactive" {
 			return a.importWeb(w, r, b)
 		}
 		data, name, meta, err := importer.Fetch(r.Context(), text(b["ref"]))
@@ -866,6 +873,8 @@ func (a *App) post(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 			v, e = chat.SuggestCategories(r.Context(), a.Library, ws, engine, false, prefs, nil)
+		case "translate-visible":
+			v, e = translate.TranslateVisible(r.Context(), ws, cfg, b)
 		case "translate-selection":
 			v, e = chat.TranslateSelection(r.Context(), ws, cfg, b)
 		case "chat-export":
@@ -921,7 +930,15 @@ func (a *App) importResult(w http.ResponseWriter, ws *store.Workspace, fresh boo
 	}
 	active := job["state"] == "queued" || job["state"] == "running"
 	queued := fresh || (len(array(object(paper["meta"])["pages"])) == 0 && !active)
+	if b["kind"] == "interactive" && object(paper["meta"])["source_type"] == "web" && b["translate"] != false && b["read"] != true && !active && len(array(object(paper["translation"])["en_pages"])) > 0 {
+		queued = true
+	}
 	if queued {
+		if object(paper["meta"])["source_type"] == "web" {
+			delete(b, "pages")
+			delete(b, "page_cap")
+			b["scope"] = "all"
+		}
 		if b["translate"] == false {
 			_, e = a.Jobs.Prepare(ws)
 		} else {

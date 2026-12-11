@@ -66,111 +66,86 @@ func resolve(base, ref string) string {
 	return b.ResolveReference(u).String()
 }
 
-var hfSpacePathRE = regexp.MustCompile(`^/spaces/([\w-]+)/([\w-]+)/?$`)
-
-func staticSpacePage(source, pageURL string) string {
-	u, err := url.Parse(pageURL)
-	if err != nil || u.Scheme != "https" {
-		return ""
-	}
-	host := strings.ToLower(u.Hostname())
-	if host != "huggingface.co" && host != "www.huggingface.co" {
-		return ""
-	}
-	match := hfSpacePathRE.FindStringSubmatch(u.Path)
-	if match == nil {
-		return ""
-	}
-	expectedHost := strings.ReplaceAll(strings.ToLower(match[1]+"-"+match[2]), "_", "-") + ".static.hf.space"
-	doc, err := html.Parse(strings.NewReader(source))
+func readWebPage(ctx context.Context, address string) (*html.Node, string, error) {
+	data, final, err := get(ctx, address, 8<<20)
 	if err != nil {
-		return ""
+		return nil, "", err
 	}
-	target := ""
-	walk(doc, func(n *html.Node) {
-		if target != "" || n.Type != html.ElementNode || n.Data != "iframe" {
-			return
-		}
-		src := attr(n, "src")
-		if src == "" {
-			return
-		}
-		resolved := resolve(pageURL, src)
-		addr, err := url.Parse(resolved)
-		if err == nil && addr.Scheme == "https" && strings.ToLower(addr.Hostname()) == expectedHost {
-			target = resolved
-		}
-	})
-	return target
+	if !bytes.Contains(data[:min(512, len(data))], []byte("<")) {
+		return nil, "", fmt.Errorf("这个链接不是 HTML 网页")
+	}
+	doc, err := html.Parse(bytes.NewReader(data))
+	return doc, final, err
 }
 
-// FetchWeb freezes scripts and executable navigation before exposing a same-origin snapshot.
 func FetchWeb(ctx context.Context, address string) (string, M, []any, error) {
-	data, sourceURL, err := get(ctx, address, 8<<20)
+	return FetchWebWithOptions(ctx, address, false)
+}
+
+func FetchWebWithOptions(ctx context.Context, address string, interactive bool) (string, M, []any, error) {
+	if interactive && !httpsURL(address) {
+		return "", nil, nil, fmt.Errorf("交互网页需要公开的 HTTPS 链接。")
+	}
+	doc, sourceURL, err := readWebPage(ctx, address)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	if !strings.Contains(strings.ToLower(string(data[:min(512, len(data))])), "<") {
-		return "", nil, nil, fmt.Errorf("这个链接不是 HTML 网页")
-	}
 	finalURL := sourceURL
-	frame := staticSpacePage(string(data), sourceURL)
-	if frame != "" {
-		frameData, frameFinal, err := get(ctx, frame, 8<<20)
+	if frame := spaceFrame(doc, sourceURL); frame != "" {
+		doc, finalURL, err = readWebPage(ctx, frame)
 		if err != nil {
 			return "", nil, nil, err
 		}
-		if !strings.Contains(strings.ToLower(string(frameData[:min(512, len(frameData))])), "<") {
-			return "", nil, nil, fmt.Errorf("这个链接不是 HTML 网页")
-		}
-		data = frameData
-		finalURL = frameFinal
-	}
-	applySource := func(meta M) {
-		if frame != "" && meta != nil {
-			meta["url"] = sourceURL
-			meta["source"] = sourceURL
-			if u, err := url.Parse(sourceURL); err == nil && u.Hostname() != "" {
-				meta["venue"] = u.Hostname()
-			}
+		if spaceSlug(frame) != spaceSlug(finalURL) {
+			return "", nil, nil, fmt.Errorf("无法识别 Hugging Face Space 的正文地址。")
 		}
 	}
-	snapshot, meta, blocks, err := freezeWeb(ctx, string(data), finalURL)
-	if err != nil && strings.Contains(strings.ToLower(string(data)), "<script") {
-		rendered, renderErr := renderWeb(ctx, finalURL)
-		if renderErr != nil {
-			return "", nil, nil, renderErr
-		}
-		snapshot, meta, blocks, err = freezeWeb(ctx, rendered, finalURL)
-		applySource(meta)
-		return snapshot, meta, blocks, err
+	if interactive && !httpsURL(finalURL) {
+		return "", nil, nil, fmt.Errorf("交互网页需要公开的 HTTPS 链接。")
 	}
-	applySource(meta)
-	return snapshot, meta, blocks, err
-}
-func freezeWeb(ctx context.Context, source, base string) (string, M, []any, error) {
-	doc, err := html.Parse(strings.NewReader(source))
+	scope := bodyScope(doc)
+	if !hasBodyText(scope) && firstElement(doc, "script") != nil {
+		rendered, err := renderWeb(ctx, finalURL)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		doc, err = html.Parse(strings.NewReader(rendered))
+		if err != nil {
+			return "", nil, nil, err
+		}
+		scope = bodyScope(doc)
+	}
+	if !hasBodyText(scope) {
+		return "", nil, nil, fmt.Errorf("没有找到足够的网页正文；请使用静态文章链接")
+	}
+	hasControls := httpsURL(finalURL) && interactiveControls(doc)
+	snapshot, meta, blocks, err := freezeWeb(ctx, doc, scope, finalURL, !interactive)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	var head, body, scope *html.Node
+	if finalURL != sourceURL || interactive {
+		source, _ := url.Parse(sourceURL)
+		meta["url"], meta["source"], meta["venue"], meta["live_url"] = sourceURL, sourceURL, source.Hostname(), finalURL
+	}
+	if hasControls || interactive {
+		meta["interactive"] = true
+	}
+	return snapshot, meta, blocks, nil
+}
+
+func freezeWeb(ctx context.Context, doc, scope *html.Node, pageURL string, archive bool) (string, M, []any, error) {
+	base := pageURL
+	var head *html.Node
 	title := ""
 	author := ""
 	date := ""
 	walk(doc, func(n *html.Node) {
+		if n.Type != html.ElementNode {
+			return
+		}
 		switch n.Data {
 		case "head":
 			head = n
-		case "body":
-			body = n
-		case "article":
-			if scope == nil || scope.Data != "article" {
-				scope = n
-			}
-		case "main":
-			if scope == nil {
-				scope = n
-			}
 		case "title":
 			title = textNode(n)
 		case "base":
@@ -186,13 +161,10 @@ func freezeWeb(ctx context.Context, source, base string) (string, M, []any, erro
 			}
 		}
 	})
-	if body == nil {
-		return "", nil, nil, fmt.Errorf("网页没有正文")
-	}
-	if scope == nil {
-		scope = body
-	}
 	remaining := 32 << 20
+	if !archive {
+		remaining = 0
+	}
 	requests := 0
 	cache := map[string]string{}
 	missing := []any{}
@@ -236,12 +208,13 @@ func freezeWeb(ctx context.Context, source, base string) (string, M, []any, erro
 		if n.Type != html.ElementNode {
 			return
 		}
-		switch n.Data {
-		case "script", "noscript", "base", "iframe", "object", "embed", "form", "template":
+		if removedTags[n.Data] {
 			if n.Parent != nil {
 				n.Parent.RemoveChild(n)
 			}
 			return
+		}
+		switch n.Data {
 		case "meta":
 			if attr(n, "http-equiv") != "" {
 				n.Parent.RemoveChild(n)
@@ -250,6 +223,11 @@ func freezeWeb(ctx context.Context, source, base string) (string, M, []any, erro
 		case "link":
 			if strings.Contains(attr(n, "rel"), "stylesheet") {
 				address := resolve(base, attr(n, "href"))
+				if !archive {
+					missing = append(missing, address)
+					setAttr(n, "href", address)
+					break
+				}
 				b, final, e := get(ctx, address, 8<<20)
 				if e == nil {
 					n.Data = "style"
@@ -310,17 +288,14 @@ func freezeWeb(ctx context.Context, source, base string) (string, M, []any, erro
 	var visit func(*html.Node, bool)
 	visit = func(n *html.Node, skip bool) {
 		if n.Type == html.ElementNode {
-			switch n.Data {
-			case "script", "style", "code", "svg", "math", "nav", "footer", "button", "textarea", "select":
-				skip = true
+			if nonBodyTags(n.Data) || !isVisibleNode(n) {
+				return
 			}
-			if attr(n, "hidden") != "" || attr(n, "aria-hidden") == "true" || attr(n, "translate") == "no" || strings.Contains(attr(n, "class"), "katex") || strings.Contains(attr(n, "style"), "display:none") {
-				skip = true
-			}
+			skip = skip || n.Data == "code" || excludesProse(n)
 			if !skip && n.Data == "img" && attr(n, "src") != "" {
 				blocks = append(blocks, M{"id": fmt.Sprintf("web-%04d", len(blocks)+1), "type": "figure", "src": attr(n, "src"), "caption_en": attr(n, "alt"), "page": 1})
 			}
-			if !skip && n.Data == "pre" {
+			if n.Data == "pre" {
 				blocks = append(blocks, M{"id": fmt.Sprintf("web-%04d", len(blocks)+1), "type": "para", "en": "```\n" + textNode(n) + "\n```", "page": 1})
 				return
 			}
@@ -359,8 +334,12 @@ func freezeWeb(ctx context.Context, source, base string) (string, M, []any, erro
 			c = next
 		}
 	}
-	visit(scope, false)
-	page, size, total := 1, 0, 0
+	skipProse := false
+	for p := scope.Parent; p != nil; p = p.Parent {
+		skipProse = skipProse || nonProseTags(p.Data) || excludesProse(p)
+	}
+	visit(scope, skipProse)
+	page, size := 1, 0
 	for _, v := range blocks {
 		b := obj(v)
 		n := len([]rune(str(b["en"])))
@@ -370,23 +349,19 @@ func freezeWeb(ctx context.Context, source, base string) (string, M, []any, erro
 		}
 		b["page"] = page
 		size += n
-		total += n
-	}
-	if total < 160 {
-		return "", nil, nil, fmt.Errorf("没有找到足够的网页正文；请使用静态文章链接")
 	}
 	pages := []any{}
 	for i := 1; i <= page; i++ {
 		pages = append(pages, M{"n": i})
 	}
-	u, _ := url.Parse(base)
-	meta := M{"title_en": first(title, u.Hostname()), "url": base, "source": base, "source_type": "web", "authors": author, "date": date, "venue": u.Hostname(), "pages": pages, "page_count": page, "snapshot_external_assets": missing}
+	u, _ := url.Parse(pageURL)
+	meta := M{"title_en": first(title, u.Hostname()), "url": pageURL, "source": pageURL, "source_type": "web", "authors": author, "date": date, "venue": u.Hostname(), "pages": pages, "page_count": page, "snapshot_external_assets": missing}
 	if head != nil {
 		head.InsertBefore(&html.Node{Type: html.ElementNode, Data: "meta", Attr: []html.Attribute{{Key: "http-equiv", Val: "Content-Security-Policy"}, {Key: "content", Val: snapshotCSP}}}, head.FirstChild)
 		head.InsertBefore(&html.Node{Type: html.ElementNode, Data: "meta", Attr: []html.Attribute{{Key: "charset", Val: "utf-8"}}}, head.FirstChild)
 	}
 	var out bytes.Buffer
-	err = html.Render(&out, doc)
+	err := html.Render(&out, doc)
 	return out.String(), meta, blocks, err
 }
 

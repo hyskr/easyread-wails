@@ -6,7 +6,7 @@ import (
 )
 
 func (a *App) importWeb(w http.ResponseWriter, r *http.Request, b Object) error {
-	snapshot, meta, blocks, err := importer.FetchWeb(r.Context(), text(b["ref"]))
+	snapshot, meta, blocks, err := importer.FetchWebWithOptions(r.Context(), text(b["ref"]), b["kind"] == "interactive")
 	if err != nil {
 		return err
 	}
@@ -14,9 +14,5 @@ func (a *App) importWeb(w http.ResponseWriter, r *http.Request, b Object) error 
 	if err != nil {
 		return err
 	}
-	// PDF page limits do not apply to logical article batches.
-	delete(b, "pages")
-	delete(b, "page_cap")
-	b["scope"] = "all"
 	return a.importResult(w, ws, fresh, b)
 }
